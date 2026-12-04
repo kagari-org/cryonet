@@ -27,6 +27,7 @@ tokio = { version = "1.49.0", features = ["full"] }
 tun-rs = { version = "2.7.8", features = ["async"] }
 rustrtc = "0.3.145"
 tokio-tungstenite = { version = "0.28.0", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 p256 = { version = "0.14.0-rc.8", features = ["serde", "ecdh", "getrandom", "std"] }
 aes-gcm = "0.10.3"
 sha2 = "0.11.0"
