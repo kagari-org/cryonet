@@ -83,6 +83,7 @@ ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -j ACCEPT
 log "start coturn"
 ip netns exec "$NS_SRV" "$TURNBIN" \
     -a -u "$TURN_USER:$TURN_PASS" -r "$TURN_REALM" --allow-loopback-peers \
+    --cli-password "$TURN_PASS" \
     -L "$TURN_HOST" -E "$TURN_HOST" -p "$TURN_PORT" \
     --no-tcp --no-tls --no-dtls --no-stdout-log \
     --log-file "$OUT/turn.log" --pidfile "$OUT/turn.pid" -n \
@@ -91,7 +92,7 @@ TURN_PID=$!
 sleep 1
 kill -0 "$TURN_PID" 2>/dev/null || {
     log "coturn failed to start"
-    tail -40 "$OUT/turn-stdout.log" "$OUT/turn.log" 2>/dev/null
+    tail -40 "$OUT/turn-stdout.log" "$OUT"/turn*.log 2>/dev/null
     exit 1
 }
 TURN_URL="turn:$TURN_HOST:$TURN_PORT|$TURN_USER|$TURN_PASS"

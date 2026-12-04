@@ -14,26 +14,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  unit:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: jlumbroso/free-disk-space@main
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Unit tests
-        run: nix develop -L -c cargo test --workspace --locked
-
-  netns:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: unit
-    steps:
-      - uses: actions/checkout@v5
-      - uses: jlumbroso/free-disk-space@main
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+        run: nix develop -L -c cargo test --release --workspace --locked
       - name: Build binaries
         run: nix develop -L -c cargo build --release
       - name: Install netns test dependencies
