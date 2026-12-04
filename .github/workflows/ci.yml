@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jlumbroso/free-disk-space@main
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Unit tests
+        run: nix develop -L -c cargo test --workspace --locked
+
+  netns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: unit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jlumbroso/free-disk-space@main
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Build binaries
+        run: nix develop -L -c cargo build --release
+      - name: Install netns test dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iperf3 coturn iptables iproute2 iputils-ping
+      - name: Run netns tests
+        run: |
+          sudo COUNT=5 DELAY=0ms timeout --kill-after=10 300 test/run-netns.sh test/latency_control_netns.sh
+          sudo COUNT=5 DELAY=0ms timeout --kill-after=10 300 test/run-netns.sh test/latency_tun_2node.sh
+          sudo DURATION=2 timeout --kill-after=10 300 test/run-netns.sh test/bw_tap_2node.sh
+          sudo DURATION=2 SKIP_BASE=1 UDP=0 CPU1=0 CPU2=0 CPIC=0 CPIS=0 timeout --kill-after=10 300 test/run-netns.sh test/bw_tun_2node.sh
+          sudo DURATION=2 timeout --kill-after=10 300 test/run-netns.sh test/bw_nat_turn_2node.sh
+          sudo N=5 HOLD=5 STABLE=4 MAX_WAIT=120 timeout --kill-after=10 300 test/run-netns.sh test/control_plane_netns.sh
+      - name: Upload netns results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: netns-results
+          path: test/results/
+          if-no-files-found: ignore
+          retention-days: 7
