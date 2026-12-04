@@ -79,14 +79,22 @@ return network.registerProtocol('cryonet', {
 				? true : _('Use 1–15 ASCII letters, digits, underscores, dots or hyphens. Single-dot and double-dot names are not allowed.');
 		};
 
-		o = s.taboption('general', form.Value, 'ipv6_subnet', _('IPv6 subnet'),
-			_('Optional /64 IPv6 subnet, for example fd00:1234:5678:9abc::/64 or 2001:db8:1:2::/64. The node ID is appended as the interface identifier.'));
+		o = s.taboption('general', form.Value, 'ipv6_prefix', _('IPv6 prefix'),
+			_('Optional IPv6 prefix of at most /64, for example fd00:1234:5678:9abc::/64. Cryonet allocates a per-node address from it.'));
 		o.datatype = 'cidr6';
 		o.rmempty = true;
 		o.validate = (section_id, value) => {
-			return !value || (/\/64$/.test(value))
-				? true : _('Enter an IPv6 /64 subnet, for example fd00::/64.');
+			if (!value) return true;
+			const length = parseInt(value.split('/')[1], 10);
+			return length >= 0 && length <= 64
+				? true : _('Enter an IPv6 prefix of /64 or shorter, for example fd00::/64.');
 		};
+
+		o = s.taboption('general', form.Value, 'ipv6_subnet', _('IPv6 subnet length'),
+			_('Prefix length assigned to the interface address. Defaults to 128. Use 64 for TAP mode without a routing protocol so nodes share an on-link subnet.'));
+		o.datatype = 'range(0,128)';
+		o.placeholder = '128';
+		o.rmempty = true;
 
 		o = s.taboption('general', form.Value, 'ipaddr', _('IPv4 address'),
 			_('Optional address in CIDR notation, for example 10.11.0.254/24.'));

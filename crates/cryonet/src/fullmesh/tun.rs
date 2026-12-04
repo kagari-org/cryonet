@@ -27,6 +27,7 @@ pub(crate) struct TunManager {
     enable_packet_information: bool,
     enable_mpls: bool,
     ipv6: Option<Ipv6Addr>,
+    ipv6_subnet: u8,
     keepalive_interval: Duration,
     next_device: u32,
 
@@ -40,12 +41,14 @@ impl TunManager {
         enable_packet_information: bool,
         enable_mpls: bool,
         ipv6: Option<Ipv6Addr>,
+        ipv6_subnet: u8,
     ) -> TunManager {
         Self::new_with_parameters(
             interface_prefix,
             enable_packet_information,
             enable_mpls,
             ipv6,
+            ipv6_subnet,
             Duration::from_secs(3),
         )
     }
@@ -55,6 +58,7 @@ impl TunManager {
         enable_packet_information: bool,
         enable_mpls: bool,
         ipv6: Option<Ipv6Addr>,
+        ipv6_subnet: u8,
         keepalive_interval: Duration,
     ) -> TunManager {
         TunManager {
@@ -62,6 +66,7 @@ impl TunManager {
             enable_packet_information,
             enable_mpls,
             ipv6,
+            ipv6_subnet,
             keepalive_interval,
             next_device: 0,
             devices: HashMap::new(),
@@ -81,7 +86,7 @@ impl TunManager {
             builder = builder.packet_information(true);
         }
         if let Some(ipv6) = self.ipv6 {
-            builder = builder.ipv6(ipv6, 64u8);
+            builder = builder.ipv6(ipv6, self.ipv6_subnet);
         }
         let device = Arc::new(builder.build_async()?);
         if self.enable_mpls {

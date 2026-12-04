@@ -60,7 +60,9 @@ struct Args {
     #[clap(env, long, default_value_t = false)]
     enable_mpls: bool,
     #[clap(env, long)]
-    ipv6_subnet: Option<Ipv6Cidr>,
+    ipv6_prefix: Option<Ipv6Cidr>,
+    #[clap(env, long, default_value_t = 128, value_parser = clap::value_parser!(u8).range(0..=128))]
+    ipv6_subnet: u8,
     #[clap(env, long)]
     ctl_path: Option<PathBuf>,
 
@@ -128,12 +130,12 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(default_name);
                 let name: String = name.trim().chars().take(64).collect();
                 let ipv6 = args
-                    .ipv6_subnet
-                    .map(|subnet| -> Result<Ipv6Addr> {
-                        if subnet.network_length() != 64 {
-                            bail!("IPv6 subnet must be a /64");
+                    .ipv6_prefix
+                    .map(|prefix| -> Result<Ipv6Addr> {
+                        if prefix.network_length() > 64 {
+                            bail!("IPv6 prefix must be at most /64");
                         }
-                        let mut octets = subnet.first_address().octets();
+                        let mut octets = prefix.first_address().octets();
                         octets[8..].copy_from_slice(&rand::random::<u64>().max(1).to_be_bytes());
                         Ok(Ipv6Addr::from(octets))
                     })
@@ -183,6 +185,7 @@ async fn main() -> Result<()> {
                         args.enable_mpls,
                         ips.clone(),
                         ipv6,
+                        args.ipv6_subnet,
                     )?)))
                 } else {
                     Rc::new(Mutex::new(Box::new(TunManager::new(
@@ -190,6 +193,7 @@ async fn main() -> Result<()> {
                         args.enable_packet_information,
                         args.enable_mpls,
                         ipv6,
+                        args.ipv6_subnet,
                     ))))
                 };
                 let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;

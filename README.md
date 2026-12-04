@@ -18,7 +18,7 @@ Cryonet exchanges ECDH public keys via the control plane and encrypts data using
 
 By default, Cryonet creates a TUN device for each node. In TAP mode, Cryonet implements a pseudo-Layer 2 and creates only a single TAP device. Nodes broadcast the IP addresses on their network interfaces through the control plane and proxy ARP/NDP requests on behalf of other nodes. Cryonet maintains a mapping between node IDs and MAC addresses, so the destination node ID can be derived directly from a MAC address, allowing the packet to be forwarded straight to the target node. If a packet entering the TAP device has a source MAC address that is not the one expected by Cryonet, the packet will be dropped; therefore, you cannot bridge this Layer 2 interface to other network interfaces. Broadcast and multicast packets are forwarded to all nodes.
 
-In TAP mode, you can choose not to run a routing protocol on the interface. Simply add addresses from the same subnet to the interface to enable direct communication.
+In TAP mode, you can choose not to run a routing protocol on the interface. `--ipv6-prefix` allocates a per-node address from that prefix (the prefix length must be at most /64) and assigns it to the interface. The address is configured as a /128 by default (`--ipv6-subnet 128`), so peer reachability is left to the routes advertised by a routing protocol such as BIRD; this is the mode used with route-driven discovery tools such as namae. If you use `--ipv6-prefix` without running an IGP, add `--ipv6-subnet 64` so the address is configured as on-link and nodes can communicate directly over the shared subnet.
 
 Packets in TAP mode are identical to those in TUN mode, so nodes in the network can mix TUN mode and TAP mode.
 

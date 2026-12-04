@@ -14,7 +14,8 @@ proto_cryonet_init_config() {
 	proto_config_add_string 'ice_servers'
 	proto_config_add_string 'candidate_filter_prefixes:list(string)'
 	proto_config_add_string 'tap_interface_name'
-	proto_config_add_string 'ipv6_subnet'
+	proto_config_add_string 'ipv6_prefix'
+	proto_config_add_int 'ipv6_subnet'
 	proto_config_add_boolean 'encrypt_local_packets'
 	proto_config_add_boolean 'enable_packet_information'
 	proto_config_add_boolean 'enable_mpls'
@@ -27,9 +28,9 @@ proto_cryonet_init_config() {
 proto_cryonet_setup() {
 	local config="$1"
 	local name id token listen servers ice_servers candidate_filter_prefixes
-	local tap_interface_name ipv6_subnet encrypt_local_packets enable_packet_information enable_mpls ipaddr ip6addr
+	local tap_interface_name ipv6_prefix ipv6_subnet encrypt_local_packets enable_packet_information enable_mpls ipaddr ip6addr
 	json_get_vars name id token listen servers ice_servers candidate_filter_prefixes \
-		tap_interface_name ipv6_subnet encrypt_local_packets enable_packet_information enable_mpls ipaddr ip6addr
+		tap_interface_name ipv6_prefix ipv6_subnet encrypt_local_packets enable_packet_information enable_mpls ipaddr ip6addr
 
 	case "$config" in
 		''|*[!a-zA-Z0-9_]*) proto_notify_error "$config" INVALID_INTERFACE; proto_block_restart "$config"; return 1 ;;
@@ -87,6 +88,7 @@ proto_cryonet_setup() {
 		set -- "$@" --candidate-filter-prefixes "$prefix"
 	done
 	[ -n "$tap_interface_name" ] && set -- "$@" --tap-interface-name "$tap_interface_name"
+	[ -n "$ipv6_prefix" ] && set -- "$@" --ipv6-prefix "$ipv6_prefix"
 	[ -n "$ipv6_subnet" ] && set -- "$@" --ipv6-subnet "$ipv6_subnet"
 	[ "$encrypt_local_packets" = 1 ] && set -- "$@" --encrypt-local-packets
 	[ "$enable_packet_information" = 1 ] && set -- "$@" --enable-packet-information

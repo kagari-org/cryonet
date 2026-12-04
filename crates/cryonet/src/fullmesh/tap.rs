@@ -52,6 +52,7 @@ impl TapManager {
         enable_mpls: bool,
         ips: Arc<Mutex<IpMap>>,
         ipv6: Option<Ipv6Addr>,
+        ipv6_subnet: u8,
     ) -> Result<TapManager> {
         let tap_mac = random_mac();
         let mut builder = DeviceBuilder::new()
@@ -61,7 +62,7 @@ impl TapManager {
             .mac_addr(tap_mac)
             .enable(true);
         if let Some(ipv6) = ipv6 {
-            builder = builder.ipv6(ipv6, 64u8);
+            builder = builder.ipv6(ipv6, ipv6_subnet);
         }
         let device = Arc::new(builder.build_async()?);
         if enable_mpls {
