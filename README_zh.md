@@ -10,7 +10,7 @@ Cryonet 期望用户在接口上再运行一个路由协议（如 OSPF、Babel �
 
 ## 节点 ID
 
-默认情况下，Cryonet 每次启动都会随机生成节点 ID。传入 `--persist-id` 可以持久化并在后续启动中复用：默认保存在 `cryonet.ctl` 同目录下的 `id`，也可以用 `--persist-id-file <file>` 指定路径；未开启 `--persist-id` 时 `--persist-id-file` 会被忽略。`--id` 显式指定 ID，不能与 `--persist-id` 同时使用。也可以通过环境变量 `PERSIST_ID`（布尔值）和 `PERSIST_ID_FILE`（文件路径）配置。
+默认情况下，Cryonet 每次启动都会随机生成节点 ID。传入 `--persist-id` 可以持久化并在后续启动中复用：默认保存在 `cryonet.ctl` 同目录下的 `id`，也可以用 `--persist-id-file <file>` 指定路径；未开启 `--persist-id` 时 `--persist-id-file` 会被忽略。`--id` 显式指定 ID，不能与 `--persist-id` 同时使用。也可以通过环境变量 `PERSIST_ID`（布尔值）和 `PERSIST_ID_FILE`（文件路径）配置。设置 `--ipv6-prefix` 时，接口标识由节点 ID 派生，因此持久化 ID 也会让 IPv6 地址保持稳定。
 
 在 systemd 下，控制 socket 通常位于 `RuntimeDirectory`，服务停止时该目录会被删除。若希望 ID 在服务重启后保留，可以在 unit 中设置 `RuntimeDirectoryPreserve=yes`；若要跨系统重启保留，还需要把 `--persist-id` 指到持久化位置（如 `/var/lib/cryonet/id`）。
 

@@ -12,7 +12,7 @@ Cryonet expects users to run a routing protocol (such as OSPF, Babel, etc.) on t
 
 ## Node ID
 
-By default, Cryonet generates a random node ID on every start. Pass `--persist-id` to persist it across restarts; the ID is stored in `id` next to `cryonet.ctl` unless `--persist-id-file <file>` is used. `--persist-id-file` is ignored when `--persist-id` is not set. `--id` sets the ID explicitly and cannot be combined with `--persist-id`. The `PERSIST_ID` (boolean) and `PERSIST_ID_FILE` (file path) environment variables are also supported.
+By default, Cryonet generates a random node ID on every start. Pass `--persist-id` to persist it across restarts; the ID is stored in `id` next to `cryonet.ctl` unless `--persist-id-file <file>` is used. `--persist-id-file` is ignored when `--persist-id` is not set. `--id` sets the ID explicitly and cannot be combined with `--persist-id`. The `PERSIST_ID` (boolean) and `PERSIST_ID_FILE` (file path) environment variables are also supported. When `--ipv6-prefix` is set, the interface identifier is derived from the node ID, so a persisted ID also keeps the IPv6 address stable.
 
 Under systemd the control socket normally lives in a `RuntimeDirectory`, which is removed when the service stops. If the ID should survive service restarts, add `RuntimeDirectoryPreserve=yes` to the unit; to survive reboots as well, point `--persist-id` at persistent storage such as `/var/lib/cryonet/id`.
 

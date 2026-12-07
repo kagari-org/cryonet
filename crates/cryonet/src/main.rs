@@ -111,6 +111,17 @@ fn default_name() -> String {
         .unwrap_or_default()
 }
 
+fn ipv6_address(prefix: Ipv6Cidr, id: u64) -> Result<Ipv6Addr> {
+    if prefix.network_length() > 64 {
+        bail!("IPv6 prefix must be at most /64");
+    }
+    let mut octets = prefix.first_address().octets();
+    // Derive the interface identifier from the node ID so the address stays
+    // the same across restarts.
+    octets[8..].copy_from_slice(&id.to_be_bytes());
+    Ok(Ipv6Addr::from(octets))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -151,14 +162,7 @@ async fn main() -> Result<()> {
                 let name: String = name.trim().chars().take(64).collect();
                 let ipv6 = args
                     .ipv6_prefix
-                    .map(|prefix| -> Result<Ipv6Addr> {
-                        if prefix.network_length() > 64 {
-                            bail!("IPv6 prefix must be at most /64");
-                        }
-                        let mut octets = prefix.first_address().octets();
-                        octets[8..].copy_from_slice(&rand::random::<u64>().max(1).to_be_bytes());
-                        Ok(Ipv6Addr::from(octets))
-                    })
+                    .map(|prefix| ipv6_address(prefix, id))
                     .transpose()?;
                 let (mode, interface) = if args.tap_mode {
                     ("tap".to_owned(), args.tap_interface_name.clone())
@@ -236,4 +240,32 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_interface_id_is_derived_from_the_node_id() {
+        let prefix: Ipv6Cidr = "2001:db8::/64".parse().unwrap();
+        assert_eq!(
+            ipv6_address(prefix, 0x1234).unwrap(),
+            "2001:db8::1234".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            ipv6_address(prefix, 0).unwrap(),
+            "2001:db8::".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            ipv6_address(prefix, u64::MAX).unwrap(),
+            "2001:db8::ffff:ffff:ffff:ffff".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn ipv6_prefixes_longer_than_a_64_are_rejected() {
+        let prefix: Ipv6Cidr = "2001:db8::/65".parse().unwrap();
+        assert!(ipv6_address(prefix, 1).is_err());
+    }
 }
