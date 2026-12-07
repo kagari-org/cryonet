@@ -32,6 +32,10 @@ V_RTR2=nvr2-$$
 mkdir -p "$OUT"
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
+cryonet_iface() { # ns
+    ip -n "$1" -o link show 2>/dev/null \
+        | awk -F': ' '$2 ~ /^cn/ { sub(/@.*/, "", $2); print $2; exit }'
+}
 cleanup() {
     for ns in "$NS_SRV" "$NS_RTR" "$NS_CLI"; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
@@ -106,24 +110,22 @@ RUST_LOG=warn ip netns exec "$NS_CLI" "$BIN" \
     --listen 0.0.0.0:2333 --ctl-path "$OUT/b.ctl" \
     --ice-servers "$TURN_URL" >"$OUT/node2.log" 2>&1 &
 
-ok=0
+IF_SRV= IF_CLI=
 for _ in $(seq 1 180); do
-    if ip -n "$NS_SRV" link show cn0 >/dev/null 2>&1 \
-        && ip -n "$NS_CLI" link show cn0 >/dev/null 2>&1; then
-        ok=1
-        break
-    fi
+    IF_SRV=$(cryonet_iface "$NS_SRV")
+    IF_CLI=$(cryonet_iface "$NS_CLI")
+    [ -n "$IF_SRV" ] && [ -n "$IF_CLI" ] && break
     sleep 0.5
 done
-log "tun devices up=$ok"
-if [ "$ok" != 1 ]; then
+log "tun devices up=$([ -n "$IF_SRV" ] && [ -n "$IF_CLI" ] && echo 1 || echo 0) ($IF_SRV $IF_CLI)"
+if [ -z "$IF_SRV" ] || [ -z "$IF_CLI" ]; then
     tail -40 "$OUT/node1.log" "$OUT/node2.log"
     exit 1
 fi
-ip -n "$NS_SRV" addr add "$TA/24" dev cn0
-ip -n "$NS_SRV" link set cn0 up mtu 1280
-ip -n "$NS_CLI" addr add "$TB/24" dev cn0
-ip -n "$NS_CLI" link set cn0 up mtu 1280
+ip -n "$NS_SRV" addr add "$TA/24" dev "$IF_SRV"
+ip -n "$NS_SRV" link set "$IF_SRV" up mtu 1280
+ip -n "$NS_CLI" addr add "$TB/24" dev "$IF_CLI"
+ip -n "$NS_CLI" link set "$IF_CLI" up mtu 1280
 
 ok=0
 for _ in $(seq 1 60); do

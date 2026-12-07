@@ -53,7 +53,12 @@ struct Args {
     candidate_filter_prefixes: Vec<AnyIpCidr>,
     #[clap(env, long, default_value_t = false)]
     encrypt_local_packets: bool,
-    #[clap(env, long, default_value = "cn")]
+    #[clap(
+        env,
+        long,
+        default_value = "cn",
+        help = "Prefix of per-peer TUN interface names; the node ID is appended in base32, so at most 2 characters fit"
+    )]
     interface_prefix: String,
     #[clap(env, long, default_value_t = false)]
     enable_packet_information: bool,
@@ -143,7 +148,7 @@ async fn main() -> Result<()> {
                 let (mode, interface) = if args.tap_mode {
                     ("tap".to_owned(), args.tap_interface_name.clone())
                 } else {
-                    ("tun".to_owned(), format!("{}<seq>", args.interface_prefix))
+                    ("tun".to_owned(), format!("{}<id>", args.interface_prefix))
                 };
                 let info = DaemonInfo {
                     id,
@@ -194,7 +199,7 @@ async fn main() -> Result<()> {
                         args.enable_mpls,
                         ipv6,
                         args.ipv6_subnet,
-                    ))))
+                    )?)))
                 };
                 let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;
                 let fm = FullMesh::new(

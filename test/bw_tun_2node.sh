@@ -50,6 +50,10 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 now() { date +%s%N; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.3f", (a-b)/1e9}'; }
 CLK=$(getconf CLK_TCK)
+cryonet_iface() { # ns
+    ip -n "$1" -o link show 2>/dev/null \
+        | awk -F': ' '$2 ~ /^cn/ { sub(/@.*/, "", $2); print $2; exit }'
+}
 
 cleanup() {
     log "cleanup (rc=$? last=$BASH_COMMAND)"
@@ -170,9 +174,9 @@ link_stats() { # tag
         for i in 1 2; do
             ns="NS$i"; v="V$i"
             echo "--- ns$i veth ---"; ip -n "${!ns}" -s link show "${!v}"
-            for d in cn0; do
-                ip -n "${!ns}" link show "$d" >/dev/null 2>&1 && { echo "--- ns$i $d ---"; ip -n "${!ns}" -s link show "$d"; }
-            done
+            d=$(cryonet_iface "${!ns}")
+            [ -n "$d" ] || continue
+            echo "--- ns$i $d ---"; ip -n "${!ns}" -s link show "$d"
         done
     } >>"$OUT/link-stats-$1.txt" 2>&1
 }
@@ -229,14 +233,23 @@ link_up() { # ns dev
 log "starting node 1 and 2 (mode=$MODE)"
 start_node "$NS1" 1 "$OUT/a.ctl" "$CPU1"
 start_node "$NS2" 2 "$OUT/b.ctl" "$CPU2" "ws://$A:2333"
+IF1= IF2=
 for _ in $(seq 1 300); do
-    ip -n "$NS1" link show cn0 >/dev/null 2>&1 && ip -n "$NS2" link show cn0 >/dev/null 2>&1 && break
+    IF1=$(cryonet_iface "$NS1")
+    IF2=$(cryonet_iface "$NS2")
+    [ -n "$IF1" ] && [ -n "$IF2" ] && break
     sleep 0.2
 done
-ip -n "$NS1" addr add "$TA/32" dev cn0; link_up "$NS1" cn0
-ip -n "$NS2" addr add "$TB/32" dev cn0; link_up "$NS2" cn0
-ip -n "$NS1" route add "$TB/32" dev cn0
-ip -n "$NS2" route add "$TA/32" dev cn0
+[ -n "$IF1" ] && [ -n "$IF2" ] || {
+    log "ERROR TUN devices not created"
+    tail -40 "$OUT/node1.log"; tail -40 "$OUT/node2.log"
+    exit 1
+}
+log "interfaces: $IF1 $IF2"
+ip -n "$NS1" addr add "$TA/32" dev "$IF1"; link_up "$NS1" "$IF1"
+ip -n "$NS2" addr add "$TB/32" dev "$IF2"; link_up "$NS2" "$IF2"
+ip -n "$NS1" route add "$TB/32" dev "$IF1"
+ip -n "$NS2" route add "$TA/32" dev "$IF2"
 
 log "waiting for data path"
 ok=0
@@ -249,7 +262,7 @@ log "data path up after ${i}s"
 "$CRYOC" -c "$OUT/a.ctl" fmp >"$OUT/fmp-a.txt" 2>&1 || true
 "$CRYOC" -c "$OUT/a.ctl" stats >"$OUT/stats-a-before.txt" 2>&1 || true
 
-log "MTU/mss: cn0=$(ip -n "$NS1" link show cn0 | sed -n 's/.*mtu \([0-9]*\).*/\1/p')"
+log "MTU/mss: $IF1=$(ip -n "$NS1" link show "$IF1" | sed -n 's/.*mtu \([0-9]*\).*/\1/p')"
 ip netns exec "$NS1" "$IPERF3" -c "$TB" -t 2 -O 1 -i 0 >/dev/null 2>&1 || true
 
 PERF=${PERF:-}

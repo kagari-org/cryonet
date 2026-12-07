@@ -22,6 +22,10 @@ TB=10.100.0.2
 mkdir -p "$OUT"
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
+cryonet_iface() { # ns
+    ip -n "$1" -o link show 2>/dev/null \
+        | awk -F': ' '$2 ~ /^cn/ { sub(/@.*/, "", $2); print $2; exit }'
+}
 cleanup() {
     for ns in "$NS1" "$NS2"; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
@@ -57,17 +61,24 @@ RUST_LOG=warn ip netns exec "$NS2" "$BIN" \
     --interface-prefix cn --servers "ws://$A:2333" \
     --listen 0.0.0.0:2333 --ctl-path "$OUT/b.ctl" >"$OUT/node2.log" 2>&1 &
 
+IF1= IF2=
 for _ in $(seq 1 120); do
-    ip -n "$NS1" link show cn0 >/dev/null 2>&1 \
-        && ip -n "$NS2" link show cn0 >/dev/null 2>&1 && break
+    IF1=$(cryonet_iface "$NS1")
+    IF2=$(cryonet_iface "$NS2")
+    [ -n "$IF1" ] && [ -n "$IF2" ] && break
     sleep 0.2
 done
-ip -n "$NS1" addr add "$TA/32" dev cn0
-ip -n "$NS1" link set cn0 up mtu 1280
-ip -n "$NS1" route add "$TB/32" dev cn0
-ip -n "$NS2" addr add "$TB/32" dev cn0
-ip -n "$NS2" link set cn0 up mtu 1280
-ip -n "$NS2" route add "$TA/32" dev cn0
+[ -n "$IF1" ] && [ -n "$IF2" ] || {
+    tail -40 "$OUT/node1.log" "$OUT/node2.log"
+    exit 1
+}
+log "interfaces: $IF1 $IF2"
+ip -n "$NS1" addr add "$TA/32" dev "$IF1"
+ip -n "$NS1" link set "$IF1" up mtu 1280
+ip -n "$NS1" route add "$TB/32" dev "$IF1"
+ip -n "$NS2" addr add "$TB/32" dev "$IF2"
+ip -n "$NS2" link set "$IF2" up mtu 1280
+ip -n "$NS2" route add "$TA/32" dev "$IF2"
 
 ok=0
 for _ in $(seq 1 120); do

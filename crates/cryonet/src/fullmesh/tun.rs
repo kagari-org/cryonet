@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{select, sync::watch};
@@ -22,6 +22,13 @@ use crate::{
     utils::{delayed_interval, enable_mpls_input, jitter},
 };
 
+// IFNAMSIZ (16) minus the terminating NUL.
+const MAX_INTERFACE_NAME_LEN: usize = 15;
+// 64 bits of node ID take at most 13 base32 digits.
+const ENCODED_NODE_ID_LEN: usize = 13;
+// Crockford's base32 alphabet, lowercase: no i, l, o or u to avoid ambiguity.
+const NODE_ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
 pub(crate) struct TunManager {
     interface_prefix: String,
     enable_packet_information: bool,
@@ -29,10 +36,55 @@ pub(crate) struct TunManager {
     ipv6: Option<Ipv6Addr>,
     ipv6_subnet: u8,
     keepalive_interval: Duration,
-    next_device: u32,
 
     devices: HashMap<NodeId, Weak<AsyncDevice>>,
     tasks: HashMap<NodeId, watch::Sender<bool>>,
+}
+
+/// Encodes a node ID as Crockford base32, most significant digit first and
+/// without padding, so that it is stable and injective over the whole u64.
+fn encode_node_id(mut node_id: NodeId) -> String {
+    let mut buf = [0u8; ENCODED_NODE_ID_LEN];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = NODE_ID_ALPHABET[(node_id & 0x1f) as usize];
+        node_id >>= 5;
+        if node_id == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..])
+        .expect("the base32 alphabet is ASCII")
+        .to_owned()
+}
+
+fn interface_name(prefix: &str, node_id: NodeId) -> String {
+    format!("{prefix}{}", encode_node_id(node_id))
+}
+
+fn validate_interface_prefix(prefix: &str) -> Result<()> {
+    if prefix.is_empty() {
+        bail!("interface prefix must not be empty");
+    }
+    if !prefix
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "interface prefix {prefix:?} contains characters that are not allowed in interface names"
+        );
+    }
+    if prefix.starts_with('-') {
+        bail!("interface prefix must not start with '-'");
+    }
+    let max_prefix_len = MAX_INTERFACE_NAME_LEN - ENCODED_NODE_ID_LEN;
+    if prefix.len() > max_prefix_len {
+        bail!(
+            "interface prefix {prefix:?} is too long: at most {max_prefix_len} bytes fit together with a {ENCODED_NODE_ID_LEN}-digit node ID in the {MAX_INTERFACE_NAME_LEN}-byte interface name limit"
+        );
+    }
+    Ok(())
 }
 
 impl TunManager {
@@ -42,7 +94,7 @@ impl TunManager {
         enable_mpls: bool,
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
-    ) -> TunManager {
+    ) -> Result<TunManager> {
         Self::new_with_parameters(
             interface_prefix,
             enable_packet_information,
@@ -60,18 +112,18 @@ impl TunManager {
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
         keepalive_interval: Duration,
-    ) -> TunManager {
-        TunManager {
+    ) -> Result<TunManager> {
+        validate_interface_prefix(&interface_prefix)?;
+        Ok(TunManager {
             interface_prefix,
             enable_packet_information,
             enable_mpls,
             ipv6,
             ipv6_subnet,
             keepalive_interval,
-            next_device: 0,
             devices: HashMap::new(),
             tasks: HashMap::new(),
-        }
+        })
     }
 
     fn create_device(&mut self, node_id: NodeId) -> Result<Arc<AsyncDevice>> {
@@ -79,8 +131,7 @@ impl TunManager {
         if let Some(device) = self.devices.get(&node_id).and_then(Weak::upgrade) {
             return Ok(device);
         }
-        let name = format!("{}{}", self.interface_prefix, self.next_device);
-        self.next_device = self.next_device.wrapping_add(1);
+        let name = interface_name(&self.interface_prefix, node_id);
         let mut builder = DeviceBuilder::new().mtu(1280).name(name).enable(true);
         if self.enable_packet_information {
             builder = builder.packet_information(true);
@@ -225,5 +276,40 @@ async fn recv_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_ids_encode_to_stable_names() {
+        assert_eq!(encode_node_id(0), "0");
+        assert_eq!(encode_node_id(1), "1");
+        assert_eq!(encode_node_id(9), "9");
+        assert_eq!(encode_node_id(10), "a");
+        assert_eq!(encode_node_id(31), "z");
+        assert_eq!(encode_node_id(32), "10");
+        assert_eq!(encode_node_id(1 << 60), "1000000000000");
+        assert_eq!(encode_node_id(u64::MAX), "fzzzzzzzzzzzz");
+    }
+
+    #[test]
+    fn the_longest_node_id_still_fits_the_interface_name_limit() {
+        let name = interface_name("cn", u64::MAX);
+        assert_eq!(name, "cnfzzzzzzzzzzzz");
+        assert_eq!(name.len(), MAX_INTERFACE_NAME_LEN);
+        assert_eq!(interface_name("cn", 1), "cn1");
+    }
+
+    #[test]
+    fn interface_prefixes_are_validated() {
+        assert!(validate_interface_prefix("cn").is_ok());
+        assert!(validate_interface_prefix("c_").is_ok());
+        assert!(validate_interface_prefix("").is_err());
+        assert!(validate_interface_prefix("cnx").is_err());
+        assert!(validate_interface_prefix("c/n").is_err());
+        assert!(validate_interface_prefix("-c").is_err());
     }
 }
