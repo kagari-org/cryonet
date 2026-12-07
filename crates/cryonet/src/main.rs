@@ -30,6 +30,7 @@ mod connection;
 mod errors;
 mod fullmesh;
 mod mesh;
+mod state;
 mod uapi;
 mod utils;
 
@@ -41,6 +42,15 @@ struct Args {
     name: Option<String>,
     #[clap(env = "NODE_ID", long, value_parser = clap_num::maybe_hex::<u64>)]
     id: Option<u64>,
+    /// Persist the generated node ID across restarts.
+    ///
+    /// The ID is stored in `id` next to the control socket unless
+    /// `--persist-id-file` is set. Cannot be combined with `--id`.
+    #[clap(env, long, conflicts_with = "id")]
+    persist_id: bool,
+    /// File used by `--persist-id`; ignored when `--persist-id` is not set.
+    #[clap(env, long, value_name = "FILE")]
+    persist_id_file: Option<PathBuf>,
     #[clap(env, long, short)]
     token: Option<String>,
     #[clap(env, long, short, default_value = "0.0.0.0:2333")]
@@ -128,7 +138,12 @@ async fn main() -> Result<()> {
         .run_until(async move {
             let result: Result<()> = try {
                 let started_at = std::time::Instant::now();
-                let id = args.id.unwrap_or_else(rand::random);
+                let id = state::resolve_node_id(
+                    args.id,
+                    args.persist_id,
+                    args.persist_id_file,
+                    &ctl_path,
+                )?;
                 let name = args
                     .name
                     .filter(|name| !name.is_empty())
