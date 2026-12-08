@@ -22,6 +22,7 @@ use crate::{
 
 // IFNAMSIZ (16) minus the terminating NUL.
 const MAX_INTERFACE_NAME_LEN: usize = 15;
+const TUN_PI_LEN: u16 = 4;
 // 64 bits of node ID take at most 13 base32 digits.
 const ENCODED_NODE_ID_LEN: usize = 13;
 // Crockford's base32 alphabet, lowercase: no i, l, o or u to avoid ambiguity.
@@ -193,7 +194,10 @@ impl TunManager {
         if let Some(stop) = self.tasks.remove(&node_id) {
             let _ = stop.send(true);
         }
-        let mtu = self.mtu.unwrap_or_else(|| sender.tun_mtu());
+        let mut mtu = self.mtu.unwrap_or_else(|| sender.tun_mtu());
+        if self.mtu.is_none() && self.enable_packet_information {
+            mtu = mtu.saturating_sub(TUN_PI_LEN);
+        }
         let dev_send = self.create_device(node_id, mtu)?;
         let dev_recv = dev_send.clone();
         let stop_tx = watch::channel(false).0;
@@ -220,9 +224,16 @@ impl TunManager {
                 self.keepalive_interval,
                 sender,
                 dev_send,
+                self.enable_packet_information,
                 stop_tx.subscribe(),
             ));
-            tokio::spawn(recv_loop(node_id, receiver, dev_recv, stop_tx.subscribe()));
+            tokio::spawn(recv_loop(
+                node_id,
+                receiver,
+                dev_recv,
+                self.enable_packet_information,
+                stop_tx.subscribe(),
+            ));
         }
         self.tasks.insert(node_id, stop_tx);
         Ok(())
@@ -260,10 +271,16 @@ async fn send_loop(
     keepalive_interval: Duration,
     mut sender: PathSender,
     device: Arc<AsyncDevice>,
+    packet_information: bool,
     mut stop: watch::Receiver<bool>,
 ) {
     let mtu = device.mtu().unwrap_or(1500) as usize;
-    let mut buf = vec![0u8; mtu];
+    let pi = if packet_information {
+        TUN_PI_LEN as usize
+    } else {
+        0
+    };
+    let mut buf = vec![0u8; mtu + pi];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
     // We use a single byte as keepalive packet, which is guaranteed to be smaller than any valid packet.
     let keepalive = Bytes::from_static(&[0u8; 1]);
@@ -297,9 +314,15 @@ async fn recv_loop(
     node_id: NodeId,
     mut receiver: PathReceiver,
     device: Arc<AsyncDevice>,
+    packet_information: bool,
     mut stop: watch::Receiver<bool>,
 ) {
     let mtu = device.mtu().unwrap_or(1500) as usize;
+    let pi = if packet_information {
+        TUN_PI_LEN as usize
+    } else {
+        0
+    };
     loop {
         select! {
             _ = stop.changed() => break,
@@ -323,7 +346,7 @@ async fn recv_loop(
                     debug!("Received keepalive packet from node {node_id:X}");
                     continue;
                 }
-                if packet.len() > mtu {
+                if packet.len() > mtu + pi {
                     warn!("Dropping oversized packet from node {node_id:X}: {} bytes", packet.len());
                     continue;
                 }
