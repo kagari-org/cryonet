@@ -76,6 +76,9 @@ struct Args {
     ipv6_subnet: u8,
     #[clap(env, long)]
     ctl_path: Option<PathBuf>,
+    /// Disable encryption for private-network peers (insecure).
+    #[clap(env, long, default_value_t = false)]
+    no_encrypt_local: bool,
 }
 
 fn default_name() -> String {
@@ -183,8 +186,15 @@ async fn main() -> Result<()> {
                     .await?,
                 );
                 let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;
-                let fm = FullMesh::new(id, mesh.clone(), registry.clone(), dm.clone(), transport)
-                    .await?;
+                let fm = FullMesh::new(
+                    id,
+                    mesh.clone(),
+                    registry.clone(),
+                    dm.clone(),
+                    transport,
+                    !args.no_encrypt_local,
+                )
+                .await?;
                 let _uapi =
                     Uapi::new(mesh, igp, fm, registry, mgr, info, started_at, ctl_path).await?;
 

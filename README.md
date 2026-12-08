@@ -4,7 +4,7 @@
 
 Cryonet is a decentralized networking daemon. It connects nodes over WebSocket for control, establishes direct UDP paths for data, and creates TUN interfaces so nodes can communicate as if they were on a local network. Cryonet is intended to be used together with a routing protocol such as OSPF or Babel.
 
-Connections are direct; there is no relay or TURN fallback. Networks with restrictive NAT should include at least one publicly reachable node. Data traffic is encrypted.
+Connections are direct; there is no relay or TURN fallback. Networks with restrictive NAT should include at least one publicly reachable node. Data traffic is encrypted by default; `--no-encrypt-local` disables encryption for private-network peers.
 
 ## Node ID
 

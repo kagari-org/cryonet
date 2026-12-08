@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -79,6 +80,7 @@ pub(crate) struct PathSender {
     key: watch::Receiver<Option<PathKey>>,
     aes: Aes128Gcm,
     counter: u32,
+    encrypt_local: bool,
     traffic: Traffic,
 }
 
@@ -89,6 +91,7 @@ impl PathSender {
         route: Arc<RouteHandle>,
         key: watch::Receiver<Option<PathKey>>,
         traffic: Traffic,
+        encrypt_local: bool,
     ) -> Self {
         let mut aes = Aes128Gcm::new(&[0u8; 16].into());
         if let Some(key) = *key.borrow() {
@@ -101,8 +104,13 @@ impl PathSender {
             key,
             aes,
             counter: 1,
+            encrypt_local,
             traffic,
         }
+    }
+
+    fn should_encrypt(&self) -> bool {
+        self.encrypt_local || !is_private(self.route.remote())
     }
 
     fn sync_key(&mut self) -> Result<bool> {
@@ -123,39 +131,47 @@ impl PathSender {
     }
 
     pub(crate) async fn send_batch(&mut self, data: &[Bytes]) -> Result<usize> {
-        self.sync_key()?;
-        let key = self
-            .key
-            .borrow()
-            .as_ref()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("encryption key is not set"))?;
+        let encrypt = self.should_encrypt();
+        if encrypt {
+            self.sync_key()?;
+        }
+        let key = self.key.borrow().as_ref().copied();
         let mut packets = Vec::with_capacity(data.len());
         for data in data {
-            if self.counter >= 0b00011111_11111111_11111111_11111111 {
-                bail!("counter overflow");
+            if encrypt {
+                let key = key.ok_or_else(|| anyhow::anyhow!("encryption key is not set"))?;
+                if self.counter >= 0b00011111_11111111_11111111_11111111 {
+                    bail!("counter overflow");
+                }
+                let mut nonce_header = 0b10000000_00000000_00000000_00000000 | self.counter;
+                if self.id > self.peer_id {
+                    nonce_header |= 0b01000000_00000000_00000000_00000000;
+                }
+                if key.index {
+                    nonce_header |= 0b00100000_00000000_00000000_00000000;
+                }
+                let nonce_header = nonce_header.to_be_bytes();
+                let mut nonce = [0u8; 12];
+                nonce[8..].copy_from_slice(&nonce_header);
+                let nonce = Nonce::from_slice(&nonce);
+                let encrypted = self
+                    .aes
+                    .encrypt(nonce, data.as_ref())
+                    .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+                self.counter += 1;
+                let mut packet = BytesMut::with_capacity(nonce_header.len() + encrypted.len());
+                packet.extend_from_slice(&nonce_header);
+                packet.extend_from_slice(&encrypted);
+                self.traffic.mark_sent(data.len());
+                packets.push(packet.freeze());
+            } else {
+                let header = 0b10000000_00000000_00000000_00000000u32.to_be_bytes();
+                let mut packet = BytesMut::with_capacity(header.len() + data.len());
+                packet.extend_from_slice(&header);
+                packet.extend_from_slice(data);
+                self.traffic.mark_sent(data.len());
+                packets.push(packet.freeze());
             }
-            let mut nonce_header = 0b10000000_00000000_00000000_00000000 | self.counter;
-            if self.id > self.peer_id {
-                nonce_header |= 0b01000000_00000000_00000000_00000000;
-            }
-            if key.index {
-                nonce_header |= 0b00100000_00000000_00000000_00000000;
-            }
-            let nonce_header = nonce_header.to_be_bytes();
-            let mut nonce = [0u8; 12];
-            nonce[8..].copy_from_slice(&nonce_header);
-            let nonce = Nonce::from_slice(&nonce);
-            let encrypted = self
-                .aes
-                .encrypt(nonce, data.as_ref())
-                .map_err(|_| anyhow::anyhow!("encryption failed"))?;
-            self.counter += 1;
-            let mut packet = BytesMut::with_capacity(nonce_header.len() + encrypted.len());
-            packet.extend_from_slice(&nonce_header);
-            packet.extend_from_slice(&encrypted);
-            self.traffic.mark_sent(data.len());
-            packets.push(packet.freeze());
         }
         self.route.send_batch(&packets).await?;
         Ok(packets.len())
@@ -169,6 +185,7 @@ pub(crate) struct PathReceiver {
     replay: [ReplayWindow; 2],
     traffic: Traffic,
     pending: VecDeque<Bytes>,
+    encrypt_local: bool,
 }
 
 impl PathReceiver {
@@ -176,6 +193,7 @@ impl PathReceiver {
         route: Arc<RouteHandle>,
         key: watch::Receiver<Option<PathKey>>,
         traffic: Traffic,
+        encrypt_local: bool,
     ) -> Self {
         let mut receiver = Self {
             route,
@@ -187,6 +205,7 @@ impl PathReceiver {
             replay: [ReplayWindow::new(), ReplayWindow::new()],
             traffic,
             pending: VecDeque::new(),
+            encrypt_local,
         };
         if let Some(key) = *receiver.key.borrow() {
             receiver.aes[usize::from(key.index)] = Aes128Gcm::new(&key.key);
@@ -212,7 +231,11 @@ impl PathReceiver {
         let counter = u32::from_be_bytes([data[0], data[1], data[2], data[3]])
             & 0b00011111_11111111_11111111_11111111;
         if counter == 0 {
-            bail!("received unexpected unencrypted packet");
+            if self.encrypt_local || !is_private(self.route.remote()) {
+                bail!("received unexpected unencrypted packet");
+            }
+            self.traffic.mark_received(data.len() - 4);
+            return Ok(data.slice(4..));
         }
         let index = usize::from((data[0] >> 5) & 1 == 1);
         let mut nonce = [0u8; 12];
@@ -258,6 +281,13 @@ impl PathReceiver {
             }
         }
         Ok(out)
+    }
+}
+
+fn is_private(addr: std::net::SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local(),
     }
 }
 
@@ -383,13 +413,72 @@ mod encrypted_tests {
         let mut session_b = Session::new(1);
         session_a.derive(session_b.public_key()).unwrap();
         session_b.derive(session_a.public_key()).unwrap();
-        let (mut sender, _, _) = session_a.attachment(1, 2, route_a);
-        let (_, mut receiver, _) = session_b.attachment(2, 1, route_b);
+        let (mut sender, _, _) = session_a.attachment(1, 2, route_a, true);
+        let (_, mut receiver, _) = session_b.attachment(2, 1, route_b, true);
         sender.send(Bytes::from_static(b"hello")).await.unwrap();
         let packets = tokio::time::timeout(Duration::from_secs(2), receiver.recv_batch())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(packets, vec![Bytes::from_static(b"hello")]);
+    }
+}
+
+#[cfg(test)]
+mod plaintext_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::transport::{Transport, TransportConfig};
+    use bytes::Bytes;
+
+    use crate::fullmesh::session::Session;
+
+    #[tokio::test]
+    async fn plaintext_route_roundtrip_for_private_peer() {
+        let config = TransportConfig {
+            include_loopback: true,
+            ..Default::default()
+        };
+        let a = Transport::gather(config.clone()).await.unwrap();
+        let b = Transport::gather(config).await.unwrap();
+        let a_candidate = a.candidates()[0].clone();
+        let b_candidate = b.candidates()[0].clone();
+        let route_a = Arc::new(
+            a.open_route(a_candidate.id, b_candidate.address)
+                .await
+                .unwrap(),
+        );
+        let route_b = Arc::new(
+            b.open_route(b_candidate.id, a_candidate.address)
+                .await
+                .unwrap(),
+        );
+        let mut session_a = Session::new(1);
+        let mut session_b = Session::new(1);
+        session_a.derive(session_b.public_key()).unwrap();
+        session_b.derive(session_a.public_key()).unwrap();
+        let (mut sender, _, _) = session_a.attachment(1, 2, route_a, false);
+        let (_, mut receiver, _) = session_b.attachment(2, 1, route_b, false);
+        sender.send(Bytes::from_static(b"hello")).await.unwrap();
+        let packets = tokio::time::timeout(Duration::from_secs(2), receiver.recv_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packets, vec![Bytes::from_static(b"hello")]);
+    }
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::is_private;
+
+    #[test]
+    fn private_address_detection() {
+        assert!(is_private("192.168.1.1:1".parse().unwrap()));
+        assert!(is_private("10.0.0.1:1".parse().unwrap()));
+        assert!(is_private("127.0.0.1:1".parse().unwrap()));
+        assert!(!is_private("8.8.8.8:1".parse().unwrap()));
+        assert!(!is_private("[2001:4860:4860::8888]:1".parse().unwrap()));
     }
 }

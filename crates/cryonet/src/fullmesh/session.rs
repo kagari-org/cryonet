@@ -106,6 +106,7 @@ impl Session {
         id: NodeId,
         peer_id: NodeId,
         route: Arc<RouteHandle>,
+        encrypt_local: bool,
     ) -> (PathSender, PathReceiver, Traffic) {
         let traffic = Traffic::new();
         let sender = PathSender::new(
@@ -114,8 +115,14 @@ impl Session {
             route.clone(),
             self.send_key.subscribe(),
             traffic.clone(),
+            encrypt_local,
         );
-        let receiver = PathReceiver::new(route, self.recv_key.subscribe(), traffic.clone());
+        let receiver = PathReceiver::new(
+            route,
+            self.recv_key.subscribe(),
+            traffic.clone(),
+            encrypt_local,
+        );
         (sender, receiver, traffic)
     }
 }

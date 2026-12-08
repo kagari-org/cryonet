@@ -37,6 +37,7 @@ pub(crate) struct FullMesh {
     registry: crate::fullmesh::registry::RegistryHandle,
     dm: Rc<Mutex<TunManager>>,
     transport: Arc<Transport>,
+    encrypt_local: bool,
 
     peers: HashMap<NodeId, PeerMachine>,
     desired: HashSet<NodeId>,
@@ -85,6 +86,7 @@ impl FullMesh {
         registry: crate::fullmesh::registry::RegistryHandle,
         dm: Rc<Mutex<TunManager>>,
         transport: Arc<Transport>,
+        encrypt_local: bool,
     ) -> Result<FullMeshHandle> {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (path_tx, path_rx) = mpsc::channel(256);
@@ -130,6 +132,7 @@ impl FullMesh {
             peer_tick: interval(Duration::from_secs(1)),
             roster_tick: interval(Duration::from_secs(5)),
             config: PeerConfig::default(),
+            encrypt_local,
             _notifier: notifier.clone(),
         };
         tokio::task::spawn_local(fm.run());
@@ -495,7 +498,8 @@ impl FullMesh {
         let Some(session) = self.peers.get(&peer).and_then(PeerMachine::session) else {
             return Err("session disappeared".to_owned());
         };
-        let (sender, receiver, traffic) = session.attachment(self.id, peer, route);
+        let (sender, receiver, traffic) =
+            session.attachment(self.id, peer, route, self.encrypt_local);
         let mut dm = self.dm.lock().await;
         dm.connected(peer, sender, receiver)
             .await
