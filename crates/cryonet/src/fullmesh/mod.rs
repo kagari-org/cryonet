@@ -5,23 +5,59 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    fullmesh::ice::{IceReceiver, IceSender},
-    mesh::packet::NodeId,
+    mesh::packet::{NodeId, Payload},
     utils::Instant,
 };
 
-pub(crate) mod ice;
-pub(crate) mod manager;
+pub(crate) mod actor;
+pub(crate) mod path;
+pub(crate) mod peer;
 pub(crate) mod registry;
+pub(crate) mod session;
 pub(crate) mod tap;
 pub(crate) mod tun;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct IceServer {
-    pub(crate) url: String,
-    pub(crate) username: Option<String>,
-    pub(crate) credential: Option<String>,
+pub(crate) use actor::{FullMesh, FullMeshHandle};
+pub(crate) use path::{PathReceiver, PathSender};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum ControlMessage {
+    Shake {
+        candidates: Vec<String>,
+        public_key: String,
+        session: u64,
+        conn_gen: u64,
+    },
+    Rekey {
+        conn_gen: u64,
+        index: bool,
+        public_key: String,
+    },
+    RekeyConfirm {
+        conn_gen: u64,
+        index: bool,
+        public_key: String,
+    },
+    ConnectRequest {
+        responder_session: u64,
+        seen_gen: Option<u64>,
+    },
+    PathSelect {
+        conn_gen: u64,
+        local: String,
+        remote: String,
+    },
+    PathAccept {
+        conn_gen: u64,
+    },
+    PathReject {
+        conn_gen: u64,
+        reason: String,
+    },
 }
+
+#[typetag::serde]
+impl Payload for ControlMessage {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct IpEntry {
@@ -37,8 +73,8 @@ pub(crate) trait DeviceManager {
     async fn connected(
         &mut self,
         node_id: NodeId,
-        sender: IceSender,
-        receiver: IceReceiver,
+        sender: PathSender,
+        receiver: PathReceiver,
     ) -> Result<()>;
     async fn disconnected(&mut self, node_id: NodeId) -> Result<()>;
     async fn ips(&self) -> Result<Vec<IpAddr>>;
@@ -53,11 +89,9 @@ pub(crate) trait DeviceManager {
 pub(crate) type NotifyFn =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
-// Pick one side of the pair deterministically so both peers agree.
 fn pair_initiator(a: NodeId, b: NodeId) -> NodeId {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
     let mut hash = lo ^ hi.rotate_left(32);
-    // splitmix64 finalizer, stable across runs and versions
     hash ^= hash >> 30;
     hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 27;

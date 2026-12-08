@@ -33,10 +33,9 @@ pub struct DaemonInfo {
     pub mtu: u32,
     pub listen: String,
     pub ctl_path: String,
-    pub encrypt_local_packets: bool,
     pub packet_information: bool,
     pub mpls: bool,
-    pub ice_servers: Vec<String>,
+    pub stun_servers: Vec<String>,
     pub candidate_filter_prefixes: Vec<String>,
     pub local_ips: Vec<String>,
 }

@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Two-node TUN data plane behind NAT, forced through a local coturn/TURN server.
-# Run as root: sudo test/run-netns.sh test/bw_nat_turn_2node.sh
+# Two-node TUN data plane behind NAT with a local STUN server.
+# Run as root: sudo test/run-netns.sh test/bw_nat_2node.sh
+# This topology exposes the client private subnet to the server, so it verifies
+# NAT connectivity rather than forcing an srflx-only path.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/release/cryonet}
 IPERF3=${IPERF3:-$(command -v iperf3 2>/dev/null || ls -d /nix/store/*-iperf-3*/bin/iperf3 2>/dev/null | head -1)}
-TURNBIN=${TURNBIN:-$(command -v turnserver 2>/dev/null || ls -d /nix/store/*coturn-*/bin/turnserver 2>/dev/null | head -1)}
+STUNBIN=${STUNBIN:-$(command -v turnserver 2>/dev/null || ls -d /nix/store/*coturn-*/bin/turnserver 2>/dev/null | head -1)}
 IPTABLES=${IPTABLES:-iptables}
-OUT=${OUT:-$ROOT/test/results/bw-nat-turn-2node-$(date +%Y%m%d-%H%M%S)}
+OUT=${OUT:-$ROOT/test/results/bw-nat-2node-$(date +%Y%m%d-%H%M%S)}
 DURATION=${DURATION:-5}
-TURN_PORT=${TURN_PORT:-3478}
-TURN_USER=${TURN_USER:-test}
-TURN_PASS=${TURN_PASS:-test}
-TURN_REALM=${TURN_REALM:-test}
-TURN_HOST=10.10.0.2
+STUN_PORT=${STUN_PORT:-3478}
+STUN_USER=${STUN_USER:-test}
+STUN_PASS=${STUN_PASS:-test}
+STUN_REALM=${STUN_REALM:-test}
+STUN_HOST=10.10.0.2
 TA=10.100.0.1
 TB=10.100.0.2
 NS_SRV=srv-$$
@@ -28,7 +30,7 @@ V_RTR2=nvr2-$$
 [ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 1; }
 [ -n "$IPERF3" ] || { echo "missing iperf3" >&2; exit 1; }
-[ -n "$TURNBIN" ] || { echo "missing turnserver; set TURNBIN" >&2; exit 1; }
+[ -n "$STUNBIN" ] || { echo "missing turnserver; set STUNBIN" >&2; exit 1; }
 mkdir -p "$OUT"
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
@@ -61,7 +63,7 @@ ip link set "$V_RTR2" netns "$NS_RTR"
 for ns in "$NS_SRV" "$NS_RTR" "$NS_CLI"; do
     ip -n "$ns" link set lo up
 done
-ip -n "$NS_SRV" addr add "$TURN_HOST/24" dev "$V_SRV"
+ip -n "$NS_SRV" addr add "$STUN_HOST/24" dev "$V_SRV"
 ip -n "$NS_SRV" link set "$V_SRV" up
 ip -n "$NS_RTR" addr add 10.10.0.1/24 dev "$V_RTR1"
 ip -n "$NS_RTR" link set "$V_RTR1" up
@@ -70,45 +72,39 @@ ip -n "$NS_CLI" link set "$V_CLI" up
 ip -n "$NS_RTR" addr add 10.20.0.1/24 dev "$V_RTR2"
 ip -n "$NS_RTR" link set "$V_RTR2" up
 ip -n "$NS_CLI" route add default via 10.20.0.1
-ip -n "$NS_SRV" route add 10.20.0.0/24 via 10.10.0.1
 ip netns exec "$NS_RTR" sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
 ip netns exec "$NS_RTR" "$IPTABLES" -t nat -A POSTROUTING \
     -s 10.20.0.0/24 -o "$V_RTR1" -j MASQUERADE
 ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -m conntrack \
     --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -p udp \
-    -s 10.20.0.0/24 -d "$TURN_HOST" --dport "$TURN_PORT" -j ACCEPT
-ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -p udp \
-    -s 10.20.0.0/24 -d 10.10.0.0/24 -j DROP
-ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -p udp \
-    -d 10.20.0.0/24 -j DROP
 ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -j ACCEPT
 
-log "start coturn"
-ip netns exec "$NS_SRV" "$TURNBIN" \
-    -a -u "$TURN_USER:$TURN_PASS" -r "$TURN_REALM" --allow-loopback-peers \
-    --cli-password "$TURN_PASS" \
-    -L "$TURN_HOST" -E "$TURN_HOST" -p "$TURN_PORT" \
+ip -n "$NS_SRV" route add 10.20.0.0/24 via 10.10.0.1
+log "start STUN server"
+ip netns exec "$NS_SRV" "$STUNBIN" \
+    -a -u "$STUN_USER:$STUN_PASS" -r "$STUN_REALM" \
+    --cli-password "$STUN_PASS" \
+    -L "$STUN_HOST" -E "$STUN_HOST" -p "$STUN_PORT" \
     --no-tcp --no-tls --no-dtls --no-stdout-log \
-    --log-file "$OUT/turn.log" --pidfile "$OUT/turn.pid" -n \
-    >"$OUT/turn-stdout.log" 2>&1 &
-TURN_PID=$!
+    --log-file "$OUT/stun.log" --pidfile "$OUT/stun.pid" -n \
+    >"$OUT/stun-stdout.log" 2>&1 &
+STUN_PID=$!
 sleep 1
-kill -0 "$TURN_PID" 2>/dev/null || {
-    log "coturn failed to start"
-    tail -40 "$OUT/turn-stdout.log" "$OUT"/turn*.log 2>/dev/null
+kill -0 "$STUN_PID" 2>/dev/null || {
+    log "STUN server failed to start"
+    tail -40 "$OUT/stun-stdout.log" 2>/dev/null
     exit 1
 }
-TURN_URL="turn:$TURN_HOST:$TURN_PORT|$TURN_USER|$TURN_PASS"
+STUN_URL="stun:$STUN_HOST:$STUN_PORT"
 
 log "start cryonet nodes"
 RUST_LOG=warn ip netns exec "$NS_SRV" "$BIN" \
     --interface-prefix cn --listen 0.0.0.0:2333 --ctl-path "$OUT/a.ctl" \
-    --ice-servers "$TURN_URL" >"$OUT/node1.log" 2>&1 &
+    --stun-servers "$STUN_URL" >"$OUT/node1.log" 2>&1 &
 RUST_LOG=warn ip netns exec "$NS_CLI" "$BIN" \
-    --interface-prefix cn --servers "ws://$TURN_HOST:2333" \
+    --interface-prefix cn --servers "ws://$STUN_HOST:2333" \
     --listen 0.0.0.0:2333 --ctl-path "$OUT/b.ctl" \
-    --ice-servers "$TURN_URL" >"$OUT/node2.log" 2>&1 &
+    --stun-servers "$STUN_URL" >"$OUT/node2.log" 2>&1 &
 
 IF_SRV= IF_CLI=
 for _ in $(seq 1 180); do

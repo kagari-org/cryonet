@@ -106,9 +106,8 @@ return network.registerProtocol('cryonet', {
 		o.datatype = 'cidr6';
 		o.rmempty = true;
 
-		o = s.taboption('advanced', form.Value, 'ice_servers', _('ICE servers'),
-			_('Comma-separated STUN/TURN entries: URL or URL|username|credential.'));
-		o.password = true;
+		o = s.taboption('advanced', form.Value, 'stun_servers', _('STUN servers'),
+			_('Comma-separated STUN server URLs.'));
 		o.rmempty = true;
 
 		o = s.taboption('advanced', form.DynamicList, 'candidate_filter_prefixes', _('Candidate filter prefixes'),
@@ -116,9 +115,6 @@ return network.registerProtocol('cryonet', {
 		o.datatype = 'or(cidr4,cidr6)';
 		o.rmempty = true;
 
-		o = s.taboption('advanced', form.Flag, 'encrypt_local_packets', _('Encrypt local packets'));
-		o.default = o.disabled;
-		o.rmempty = false;
 
 		o = s.taboption('advanced', form.Flag, 'enable_packet_information', _('Enable packet information'));
 		o.default = o.disabled;

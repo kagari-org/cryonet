@@ -11,12 +11,14 @@ use bytes::Bytes;
 use tokio::{select, sync::watch};
 use tracing::{debug, error, warn};
 use tun_rs::{AsyncDevice, DeviceBuilder};
+#[cfg(target_os = "linux")]
+use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use crate::{
     errors::CryonetError,
     fullmesh::{
         DeviceManager,
-        ice::{IceReceiver, IceSender},
+        path::{PathReceiver, PathSender},
     },
     mesh::packet::NodeId,
     utils::{delayed_interval, enable_mpls_input, jitter},
@@ -36,6 +38,7 @@ pub(crate) struct TunManager {
     ipv6: Option<Ipv6Addr>,
     ipv6_subnet: u8,
     keepalive_interval: Duration,
+    batch: bool,
 
     devices: HashMap<NodeId, Weak<AsyncDevice>>,
     tasks: HashMap<NodeId, watch::Sender<bool>>,
@@ -121,6 +124,7 @@ impl TunManager {
             ipv6,
             ipv6_subnet,
             keepalive_interval,
+            batch: cfg!(target_os = "linux") && !enable_packet_information,
             devices: HashMap::new(),
             tasks: HashMap::new(),
         })
@@ -132,14 +136,41 @@ impl TunManager {
             return Ok(device);
         }
         let name = interface_name(&self.interface_prefix, node_id);
-        let mut builder = DeviceBuilder::new().mtu(1280).name(name).enable(true);
-        if self.enable_packet_information {
-            builder = builder.packet_information(true);
-        }
-        if let Some(ipv6) = self.ipv6 {
-            builder = builder.ipv6(ipv6, self.ipv6_subnet);
-        }
-        let device = Arc::new(builder.build_async()?);
+        let mut batch = self.batch;
+        let device = loop {
+            let mut builder = DeviceBuilder::new()
+                .mtu(1280)
+                .name(name.clone())
+                .enable(true);
+            #[cfg(target_os = "linux")]
+            if batch {
+                builder = builder.offload(true);
+            }
+            if self.enable_packet_information {
+                builder = builder.packet_information(true);
+            }
+            if let Some(ipv6) = self.ipv6 {
+                builder = builder.ipv6(ipv6, self.ipv6_subnet);
+            }
+            match builder.build_async() {
+                Ok(device) => {
+                    self.batch = batch;
+                    break Arc::new(device);
+                }
+                Err(err) if batch => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        warn!("TUN offload is unavailable, falling back to single packets: {err}");
+                        self.batch = false;
+                        batch = false;
+                        continue;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    return Err(err.into());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
         if self.enable_mpls {
             enable_mpls_input(&device.name()?)?;
         }
@@ -153,8 +184,8 @@ impl DeviceManager for TunManager {
     async fn connected(
         &mut self,
         node_id: NodeId,
-        sender: IceSender,
-        receiver: IceReceiver,
+        sender: PathSender,
+        receiver: PathReceiver,
     ) -> Result<()> {
         if let Some(stop) = self.tasks.remove(&node_id) {
             let _ = stop.send(true);
@@ -162,14 +193,33 @@ impl DeviceManager for TunManager {
         let dev_send = self.create_device(node_id)?;
         let dev_recv = dev_send.clone();
         let stop_tx = watch::channel(false).0;
-        tokio::spawn(send_loop(
-            node_id,
-            self.keepalive_interval,
-            sender,
-            dev_send,
-            stop_tx.subscribe(),
-        ));
-        tokio::spawn(recv_loop(node_id, receiver, dev_recv, stop_tx.subscribe()));
+        if self.batch {
+            #[cfg(target_os = "linux")]
+            {
+                tokio::spawn(send_loop_batch(
+                    node_id,
+                    self.keepalive_interval,
+                    sender,
+                    dev_send,
+                    stop_tx.subscribe(),
+                ));
+                tokio::spawn(recv_loop_batch(
+                    node_id,
+                    receiver,
+                    dev_recv,
+                    stop_tx.subscribe(),
+                ));
+            }
+        } else {
+            tokio::spawn(send_loop(
+                node_id,
+                self.keepalive_interval,
+                sender,
+                dev_send,
+                stop_tx.subscribe(),
+            ));
+            tokio::spawn(recv_loop(node_id, receiver, dev_recv, stop_tx.subscribe()));
+        }
         self.tasks.insert(node_id, stop_tx);
         Ok(())
     }
@@ -204,7 +254,7 @@ impl DeviceManager for TunManager {
 async fn send_loop(
     node_id: NodeId,
     keepalive_interval: Duration,
-    mut sender: IceSender,
+    mut sender: PathSender,
     device: Arc<AsyncDevice>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -240,7 +290,7 @@ async fn send_loop(
 
 async fn recv_loop(
     node_id: NodeId,
-    mut receiver: IceReceiver,
+    mut receiver: PathReceiver,
     device: Arc<AsyncDevice>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -279,6 +329,100 @@ async fn recv_loop(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn send_loop_batch(
+    node_id: NodeId,
+    keepalive_interval: Duration,
+    mut sender: PathSender,
+    device: Arc<AsyncDevice>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut original = vec![0u8; VIRTIO_NET_HDR_LEN + 65535];
+    let mut bufs = vec![vec![0u8; 2048]; IDEAL_BATCH_SIZE];
+    let mut sizes = vec![0usize; IDEAL_BATCH_SIZE];
+    let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
+    let keepalive = Bytes::from_static(&[0u8; 1]);
+    loop {
+        select! {
+            _ = stop.changed() => break,
+            _ = keepalive_ticker.tick() => {
+                if let Err(err) = sender.send(keepalive.clone()).await {
+                    error!("Failed to send keepalive to node {node_id:X}: {err}");
+                }
+            }
+            res = device.recv_multiple(&mut original, &mut bufs, &mut sizes, 0) => {
+                let n = match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        error!("Failed to read batch from TUN for node {node_id:X}: {err}");
+                        continue;
+                    }
+                };
+                if n == 0 {
+                    continue;
+                }
+                let mut packets = Vec::with_capacity(n);
+                for (index, size) in sizes.iter().take(n).enumerate() {
+                    if *size == 0 {
+                        continue;
+                    }
+                    packets.push(Bytes::copy_from_slice(&bufs[index][..*size]));
+                }
+                if packets.is_empty() {
+                    continue;
+                }
+                if let Err(err) = sender.send_batch(&packets).await {
+                    error!("Failed to send batch to node {node_id:X}: {err}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn recv_loop_batch(
+    node_id: NodeId,
+    mut receiver: PathReceiver,
+    device: Arc<AsyncDevice>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut gro = GROTable::default();
+    loop {
+        select! {
+            _ = stop.changed() => break,
+            res = receiver.recv_batch() => {
+                let packets = match res {
+                    Ok(packets) => packets,
+                    Err(err) => {
+                        if matches!(err.downcast_ref::<CryonetError>(), Some(CryonetError::ChannelClosed)) {
+                            break;
+                        }
+                        error!("Failed to receive batch from node {node_id:X}: {err}");
+                        continue;
+                    }
+                };
+                let mut bufs = packets
+                    .into_iter()
+                    .filter(|packet| packet.len() > 1 && packet.len() <= 2000)
+                    .map(|packet| {
+                        let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
+                        buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(&packet);
+                        buf
+                    })
+                    .collect::<Vec<_>>();
+                if bufs.is_empty() {
+                    continue;
+                }
+                if let Err(err) = device
+                    .send_multiple(&mut gro, &mut bufs, VIRTIO_NET_HDR_LEN)
+                    .await
+                {
+                    error!("Failed to write batch to TUN for node {node_id:X}: {err}");
+                }
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

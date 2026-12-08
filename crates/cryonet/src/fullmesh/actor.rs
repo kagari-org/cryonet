@@ -1,0 +1,622 @@
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use crate::transport::{ProbePair, ProbeRegistration, RouteHandle, Transport};
+use anyhow::{Result, anyhow};
+use cryonet_uapi::{FullMeshStatus, PeerInfo, PendingPeer};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+    time::{Interval, interval},
+};
+use tracing::{debug, warn};
+
+use crate::{
+    fullmesh::{
+        ControlMessage, DeviceManager, NotifyFn, is_initiator,
+        path::ProbeRole,
+        peer::{PeerAction, PeerConfig, PeerEvent, PeerMachine},
+    },
+    mesh::{
+        MeshHandle,
+        packet::{NodeId, Packet},
+    },
+    utils::Instant,
+};
+
+pub(crate) struct FullMesh {
+    id: NodeId,
+    session: u64,
+    mesh: MeshHandle,
+    registry: crate::fullmesh::registry::RegistryHandle,
+    dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+    transport: Arc<Transport>,
+
+    peers: HashMap<NodeId, PeerMachine>,
+    desired: HashSet<NodeId>,
+    probes: HashMap<(NodeId, u64), Arc<Mutex<ProbeRegistration>>>,
+    probe_tasks: HashMap<(NodeId, u64), JoinHandle<()>>,
+
+    packet_rx: mpsc::Receiver<Packet>,
+    cmd_rx: mpsc::Receiver<Command>,
+    path_rx: mpsc::Receiver<PathEvent>,
+    path_tx: mpsc::Sender<PathEvent>,
+
+    next_conn_gen: u64,
+    peer_tick: Interval,
+    roster_tick: Interval,
+    config: PeerConfig,
+    _notifier: Arc<NotifyFn>,
+}
+
+#[derive(Clone)]
+pub(crate) struct FullMeshHandle {
+    tx: mpsc::Sender<Command>,
+}
+
+enum Command {
+    Wake,
+    GetPeers(oneshot::Sender<Result<FullMeshStatus>>),
+}
+
+enum PathEvent {
+    ProbeDone {
+        peer: NodeId,
+        generation: u64,
+        successes: Vec<ProbePair>,
+    },
+    ProbeFailed {
+        peer: NodeId,
+        generation: u64,
+        reason: String,
+    },
+}
+
+impl FullMesh {
+    pub(crate) async fn new(
+        id: NodeId,
+        mesh: MeshHandle,
+        registry: crate::fullmesh::registry::RegistryHandle,
+        dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+        transport: Arc<Transport>,
+    ) -> Result<FullMeshHandle> {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (path_tx, path_rx) = mpsc::channel(256);
+        let handle = FullMeshHandle { tx: cmd_tx };
+        let notifier: Arc<NotifyFn> = {
+            let handle = handle.clone();
+            Arc::new(Box::new(move || {
+                let handle = handle.clone();
+                Box::pin(async move {
+                    handle.wake();
+                    Ok(())
+                })
+            }))
+        };
+        registry
+            .register_notifier(Arc::downgrade(&notifier))
+            .await?;
+        let session = new_session();
+        let packet_rx = mesh
+            .add_dispatchee(Box::new(|packet| {
+                packet
+                    .payload
+                    .as_payload()
+                    .is_some_and(|payload| (payload as &dyn Any).is::<ControlMessage>())
+            }))
+            .await?;
+        let fm = FullMesh {
+            id,
+            session,
+            mesh,
+            registry,
+            dm,
+            transport,
+            peers: HashMap::new(),
+            desired: HashSet::new(),
+            probes: HashMap::new(),
+            probe_tasks: HashMap::new(),
+            packet_rx,
+            cmd_rx,
+            path_rx,
+            path_tx,
+            next_conn_gen: 1,
+            peer_tick: interval(Duration::from_secs(1)),
+            roster_tick: interval(Duration::from_secs(5)),
+            config: PeerConfig::default(),
+            _notifier: notifier.clone(),
+        };
+        tokio::task::spawn_local(fm.run());
+        Ok(handle)
+    }
+
+    async fn run(mut self) {
+        loop {
+            tokio::select! {
+                packet = self.packet_rx.recv() => {
+                    match packet {
+                        Some(packet) => self.on_packet(packet).await,
+                        None => break,
+                    }
+                }
+                command = self.cmd_rx.recv() => {
+                    match command {
+                        Some(command) => if !self.on_command(command).await { break },
+                        None => break,
+                    }
+                }
+                event = self.path_rx.recv() => {
+                    if let Some(event) = event {
+                        self.on_path(event).await;
+                    }
+                }
+                _ = self.peer_tick.tick() => self.on_peer_tick().await,
+                _ = self.roster_tick.tick() => self.on_roster_tick().await,
+            }
+        }
+    }
+
+    async fn on_packet(&mut self, packet: Packet) {
+        let src = packet.src;
+        if src == self.id {
+            warn!("received full mesh packet from self, ignoring");
+            return;
+        }
+        let Some(payload) = packet
+            .payload
+            .as_payload()
+            .and_then(|payload| (payload as &dyn Any).downcast_ref::<ControlMessage>())
+            .cloned()
+        else {
+            return;
+        };
+        self.ensure_peer(src);
+        let actions = self.feed(src, PeerEvent::Control { msg: payload }, Instant::now());
+        self.execute_actions(src, actions).await;
+    }
+
+    async fn on_path(&mut self, event: PathEvent) {
+        let (peer, event) = match event {
+            PathEvent::ProbeDone {
+                peer,
+                generation,
+                successes,
+            } => (
+                peer,
+                PeerEvent::ProbeDone {
+                    generation,
+                    successes,
+                },
+            ),
+            PathEvent::ProbeFailed {
+                peer,
+                generation,
+                reason,
+            } => (peer, PeerEvent::ProbeFailed { generation, reason }),
+        };
+        let actions = self.feed(peer, event, Instant::now());
+        self.execute_actions(peer, actions).await;
+    }
+
+    async fn on_peer_tick(&mut self) {
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        for (peer, machine) in &mut self.peers {
+            let result = machine.handle(PeerEvent::Tick, now);
+            if !result.is_empty() {
+                actions.push((*peer, result));
+            }
+        }
+        for (peer, actions) in actions {
+            self.execute_actions(peer, actions).await;
+        }
+    }
+
+    async fn on_roster_tick(&mut self) {
+        if let Err(err) = self.sync_roster().await {
+            warn!("failed to sync full mesh roster: {err:?}");
+        }
+        self.on_peer_tick().await;
+    }
+
+    async fn on_command(&mut self, command: Command) -> bool {
+        match command {
+            Command::Wake => {
+                if let Err(err) = self.sync_roster().await {
+                    warn!("failed to sync full mesh roster: {err:?}");
+                }
+                self.on_peer_tick().await;
+                true
+            }
+            Command::GetPeers(reply) => {
+                let status = self.status().await;
+                let _ = reply.send(status);
+                true
+            }
+        }
+    }
+
+    fn ensure_peer(&mut self, peer: NodeId) {
+        if self.peers.contains_key(&peer) {
+            return;
+        }
+        let machine = PeerMachine::new(
+            peer,
+            is_initiator(self.id, peer),
+            self.session,
+            self.transport.candidates_sdp(),
+            self.config,
+        );
+        self.peers.insert(peer, machine);
+    }
+
+    fn feed(&mut self, peer: NodeId, event: PeerEvent, now: Instant) -> Vec<PeerAction> {
+        self.peers
+            .get_mut(&peer)
+            .map_or_else(Vec::new, |machine| machine.handle(event, now))
+    }
+
+    async fn sync_roster(&mut self) -> Result<()> {
+        let table = self.registry.get_node_table().await?;
+        let live = table.keys().copied().collect::<HashSet<_>>();
+        self.desired = live.clone();
+        let now = Instant::now();
+        for peer in &live {
+            self.ensure_peer(*peer);
+            let was_desired = self.peers.get(peer).is_some_and(PeerMachine::is_desired);
+            if let Some(machine) = self.peers.get_mut(peer) {
+                machine.set_desired(true);
+            }
+            if !was_desired {
+                let actions = self.feed(*peer, PeerEvent::Desired, now);
+                self.execute_actions(*peer, actions).await;
+            }
+        }
+        let removed = self
+            .peers
+            .keys()
+            .filter(|peer| !live.contains(peer))
+            .copied()
+            .collect::<Vec<_>>();
+        for peer in removed {
+            if let Some(machine) = self.peers.get_mut(&peer) {
+                machine.set_desired(false);
+                if machine.is_active() {
+                    continue;
+                }
+            }
+            let actions = self.feed(peer, PeerEvent::Undesired, now);
+            self.execute_actions(peer, actions).await;
+            self.peers.remove(&peer);
+            self.cleanup_peer(peer).await;
+        }
+        Ok(())
+    }
+
+    async fn execute_actions(&mut self, peer: NodeId, actions: Vec<PeerAction>) {
+        let mut queue = VecDeque::from(actions);
+        while let Some(action) = queue.pop_front() {
+            let now = Instant::now();
+            match action {
+                PeerAction::RequestDial => {
+                    let generation = self.next_conn_gen;
+                    self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
+                    let actions = self.feed(peer, PeerEvent::Dial { generation }, now);
+                    queue.extend(actions);
+                }
+                PeerAction::Send { msg } => {
+                    if let Err(err) = self.mesh.send_packet_reliable(peer, Box::new(msg)).await {
+                        debug!("failed to send full mesh control to {peer:X}: {err:?}");
+                        let generation = self
+                            .peers
+                            .get(&peer)
+                            .and_then(PeerMachine::generation)
+                            .unwrap_or(0);
+                        let actions = self.feed(peer, PeerEvent::ControlFailed { generation }, now);
+                        queue.extend(actions);
+                    }
+                }
+                PeerAction::StartProbe {
+                    generation,
+                    role,
+                    peer_candidates,
+                } => {
+                    self.start_probe(peer, generation, role, peer_candidates)
+                        .await;
+                }
+                PeerAction::StopProbe { generation } => self.stop_probe(peer, generation).await,
+                PeerAction::OpenRoute {
+                    generation,
+                    local,
+                    remote,
+                } => {
+                    let result = self.open_route(local, remote).await;
+                    let actions =
+                        self.feed(peer, PeerEvent::RouteOpened { generation, result }, now);
+                    queue.extend(actions);
+                }
+                PeerAction::Attach { generation, route } => {
+                    let result = self.attach(peer, route).await;
+                    let actions = self.feed(
+                        peer,
+                        match result {
+                            Ok(traffic) => PeerEvent::Attached {
+                                generation,
+                                traffic,
+                            },
+                            Err(reason) => PeerEvent::AttachFailed { generation, reason },
+                        },
+                        now,
+                    );
+                    queue.extend(actions);
+                }
+                PeerAction::Detach => {
+                    let mut dm = self.dm.lock().await;
+                    if let Err(err) = dm.disconnected(peer).await {
+                        warn!("failed to detach peer {peer:X}: {err:?}");
+                    }
+                }
+                PeerAction::CloseRoute { route } => {
+                    route.close().await;
+                }
+                PeerAction::Close => {
+                    self.peers.remove(&peer);
+                    self.cleanup_peer(peer).await;
+                }
+            }
+        }
+    }
+
+    async fn start_probe(
+        &mut self,
+        peer: NodeId,
+        generation: u64,
+        role: ProbeRole,
+        peer_candidates: Vec<String>,
+    ) {
+        let Some(machine) = self.peers.get(&peer) else {
+            return;
+        };
+        let Some(session) = machine.session() else {
+            return;
+        };
+        let password = session.probe_key.clone();
+        let (lo, hi) = if self.id < peer {
+            (self.id, peer)
+        } else {
+            (peer, self.id)
+        };
+        let id = format!("{lo:016x}:{hi:016x}:{generation:016x}");
+        let mut pairs = build_pairs(&self.transport, &peer_candidates);
+        pairs.truncate(64);
+        if pairs.is_empty() {
+            let actions = self.feed(
+                peer,
+                PeerEvent::ProbeFailed {
+                    generation,
+                    reason: "no candidate pairs".to_owned(),
+                },
+                Instant::now(),
+            );
+            Box::pin(self.execute_actions(peer, actions)).await;
+            return;
+        }
+        let registration = self.transport.register_probe(id, password).await;
+        let registration = Arc::new(Mutex::new(registration));
+        self.probes.insert((peer, generation), registration.clone());
+        let window = self.config.probe_window;
+        let interval = self.config.probe_interval;
+        let tx = self.path_tx.clone();
+        let task = match role {
+            ProbeRole::Initiator => {
+                let registration = registration.clone();
+                tokio::spawn(async move {
+                    let mut registration = registration.lock().await;
+                    match registration.probe(&pairs, window, interval).await {
+                        Ok(successes) => {
+                            let _ = tx
+                                .send(PathEvent::ProbeDone {
+                                    peer,
+                                    generation,
+                                    successes,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(PathEvent::ProbeFailed {
+                                    peer,
+                                    generation,
+                                    reason: format!("{err:#}"),
+                                })
+                                .await;
+                        }
+                    }
+                })
+            }
+            ProbeRole::Responder => {
+                let registration = registration.clone();
+                tokio::spawn(async move {
+                    let registration = registration.lock().await;
+                    if let Err(err) = registration.open(&pairs, window, interval).await {
+                        let _ = tx
+                            .send(PathEvent::ProbeFailed {
+                                peer,
+                                generation,
+                                reason: format!("{err:#}"),
+                            })
+                            .await;
+                    }
+                })
+            }
+        };
+        self.probe_tasks.insert((peer, generation), task);
+    }
+
+    async fn stop_probe(&mut self, peer: NodeId, generation: u64) {
+        if let Some(task) = self.probe_tasks.remove(&(peer, generation)) {
+            task.abort();
+        }
+        if let Some(registration) = self.probes.remove(&(peer, generation)) {
+            tokio::spawn(async move {
+                let registration = registration.lock().await;
+                registration.close().await;
+            });
+        }
+    }
+
+    async fn open_route(&self, local: String, remote: String) -> Result<Arc<RouteHandle>, String> {
+        let local = crate::transport::RemoteCandidate::from_sdp(&local)
+            .map_err(|err| format!("invalid local candidate: {err:#}"))?;
+        let remote = crate::transport::RemoteCandidate::from_sdp(&remote)
+            .map_err(|err| format!("invalid remote candidate: {err:#}"))?;
+        let local_id = self
+            .transport
+            .candidate_id(local.address)
+            .ok_or_else(|| "local candidate is not ours".to_owned())?;
+        self.transport
+            .open_route(local_id, remote.address)
+            .await
+            .map(Arc::new)
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    async fn attach(
+        &mut self,
+        peer: NodeId,
+        route: Arc<RouteHandle>,
+    ) -> Result<crate::fullmesh::path::Traffic, String> {
+        let Some(session) = self.peers.get(&peer).and_then(PeerMachine::session) else {
+            return Err("session disappeared".to_owned());
+        };
+        let (sender, receiver, traffic) = session.attachment(self.id, peer, route);
+        let mut dm = self.dm.lock().await;
+        dm.connected(peer, sender, receiver)
+            .await
+            .map_err(|err| format!("{err:#}"))?;
+        Ok(traffic)
+    }
+
+    async fn cleanup_peer(&mut self, peer: NodeId) {
+        let keys = self
+            .probes
+            .keys()
+            .filter(|(node, _)| *node == peer)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.stop_probe(key.0, key.1).await;
+        }
+        for (key, task) in self.probe_tasks.iter() {
+            if key.0 == peer {
+                task.abort();
+            }
+        }
+        self.probe_tasks.retain(|(node, _), _| *node != peer);
+        self.probes.retain(|(node, _), _| *node != peer);
+    }
+
+    async fn status(&self) -> Result<FullMeshStatus> {
+        let now = Instant::now();
+        let mut interfaces = HashMap::new();
+        {
+            let dm = self.dm.lock().await;
+            for node in self.peers.keys() {
+                interfaces.insert(*node, dm.interface(*node));
+            }
+        }
+        let mut peers = Vec::with_capacity(self.peers.len());
+        let mut pending = Vec::new();
+        for (node, machine) in &self.peers {
+            let status = machine.status(now, interfaces.get(node).cloned().flatten());
+            if let Some((retry_in_ms, backoff_ms)) = status.backoff {
+                pending.push(PendingPeer {
+                    node: *node,
+                    retry_in_ms,
+                    backoff_ms,
+                });
+            }
+            peers.push(PeerInfo {
+                node: status.node,
+                interface: status.interface,
+                state: status.state,
+                initiator: status.initiator,
+                peer_session: status.peer_session,
+                conn_gen: status.conn_gen,
+                once_connected: status.once_connected,
+                selected_candidate: status.selected_candidate,
+                sent: status.sent,
+                received: status.received,
+                last_recv_ms: status.last_recv_ms,
+                last_rekey_ms: status.last_rekey_ms,
+                key_index: status.key_index,
+            });
+        }
+        peers.sort_by_key(|peer| peer.node);
+        pending.sort_by_key(|pending| pending.node);
+        Ok(FullMeshStatus {
+            session: self.session,
+            peers,
+            pending,
+        })
+    }
+}
+
+impl FullMeshHandle {
+    pub(crate) fn wake(&self) {
+        let _ = self.tx.try_send(Command::Wake);
+    }
+
+    pub(crate) async fn get_peers(&self) -> Result<FullMeshStatus> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::GetPeers(tx))
+            .await
+            .map_err(|_| anyhow!("full mesh actor is gone"))?;
+        rx.await.map_err(|_| anyhow!("full mesh actor is gone"))?
+    }
+}
+
+fn build_pairs(transport: &Transport, peer_candidates: &[String]) -> Vec<ProbePair> {
+    let remotes = peer_candidates
+        .iter()
+        .filter_map(|sdp| {
+            crate::transport::RemoteCandidate::from_sdp(sdp)
+                .ok()
+                .map(|remote| (sdp.clone(), remote))
+        })
+        .collect::<Vec<_>>();
+    let mut pairs = Vec::new();
+    for local in transport.candidates() {
+        for (remote_sdp, remote) in &remotes {
+            if local.address.is_ipv4() != remote.address.is_ipv4() {
+                continue;
+            }
+            pairs.push(ProbePair {
+                local: local.to_sdp(),
+                remote: remote_sdp.clone(),
+                score: local.priority as u64 + remote.priority as u64,
+                local_id: local.id,
+                remote_addr: remote.address,
+                local_mapped: None,
+                remote_observed: None,
+            });
+        }
+    }
+    pairs
+}
+
+fn new_session() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(32)
+}

@@ -8,10 +8,10 @@
 #   BIN CRYOC IPERF3 OUT TUN_MTU=1280 DURATION=10
 #   WORKERS (tokio worker threads, empty = default)
 #   MSS=1240            baseline TCP MSS, matched to TUN_MTU-40 by default
-#   ENCRYPT=0           pass --encrypt-local-packets
 #   CPU1=2 CPU2=3 CPIC=4 CPIS=5   process pinning
 #   SKIP_BASE=0         skip the no-cryonet baseline
 #   UDP=0               also run an unlimited-rate UDP iperf3 test
+#   LOSS=0              apply netem packet loss (percent) to both veth ends
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,10 +26,10 @@ DURATION=${DURATION:-10}
 MODE=${MODE:-tun}
 WORKERS=${WORKERS:-}
 MSS=${MSS:-$((TUN_MTU - 40))}
-ENCRYPT=${ENCRYPT:-0}
 SKIP_BASE=${SKIP_BASE:-0}
 BASE_UDP=${BASE_UDP:-0}
 UDP=${UDP:-0}
+LOSS=${LOSS:-0}
 CPU1=${CPU1:-2}
 CPU2=${CPU2:-3}
 CPIC=${CPIC:-4}
@@ -183,12 +183,16 @@ link_stats() { # tag
 
 # ---------------------------------------------------------------- setup
 cleanup
-log "OUT=$OUT mode=$MODE tun_mtu=$TUN_MTU duration=$DURATION workers=${WORKERS:-default} encrypt=$ENCRYPT"
+log "OUT=$OUT mode=$MODE tun_mtu=$TUN_MTU duration=$DURATION workers=${WORKERS:-default}"
 ip netns add "$NS1"; ip netns add "$NS2"
 ip link add "$V1" type veth peer name "$V2"
 ip link set "$V1" netns "$NS1"; ip link set "$V2" netns "$NS2"
 ip -n "$NS1" addr add "$A/24" dev "$V1"; ip -n "$NS1" link set lo up; ip -n "$NS1" link set "$V1" up mtu 1500
 ip -n "$NS2" addr add "$B/24" dev "$V2"; ip -n "$NS2" link set lo up; ip -n "$NS2" link set "$V2" up mtu 1500
+if [ "$LOSS" != 0 ]; then
+    ip netns exec "$NS1" tc qdisc add dev "$V1" root netem loss "${LOSS}%"
+    ip netns exec "$NS2" tc qdisc add dev "$V2" root netem loss "${LOSS}%"
+fi
 sleep 0.3
 ip netns exec "$NS1" ping -c1 -W2 -q "$B" >/dev/null || { log "ERROR underlay ping failed"; exit 1; }
 log "underlay up: $A <-> $B"
@@ -208,7 +212,6 @@ if [ "$BASE_UDP" = 1 ]; then
 fi
 
 EXTRA=()
-[ "$ENCRYPT" = 1 ] && EXTRA+=(--encrypt-local-packets)
 MODE_ARGS=(--interface-prefix cn)
 
 start_node() { # ns id ctl cpu [server]
@@ -216,7 +219,7 @@ start_node() { # ns id ctl cpu [server]
     local args=() extra_args=()
     [ -n "$srv" ] && args=(--servers "$srv")
     [ -n "$CRYONET_ARGS" ] && read -ra extra_args <<<"$CRYONET_ARGS"
-    ip netns exec "$ns" env ${WORKERS:+TOKIO_WORKER_THREADS=$WORKERS} RUST_LOG="${RUST_LOG:-info,rustrtc=off}" \
+    ip netns exec "$ns" env ${WORKERS:+TOKIO_WORKER_THREADS=$WORKERS} RUST_LOG="${RUST_LOG:-info}" \
         taskset -c "$cpu" "$BIN" "${MODE_ARGS[@]}" \
         --listen 0.0.0.0:2333 --ctl-path "$ctl" "${args[@]}" "${EXTRA[@]}" "${extra_args[@]}" \
         >"$OUT/node$id.log" 2>&1 &

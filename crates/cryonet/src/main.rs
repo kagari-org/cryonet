@@ -13,10 +13,7 @@ use std::{
 
 use crate::{
     connection::ConnManager,
-    fullmesh::{
-        DeviceManager, IceServer, manager::FullMesh, registry::Registry, tap::TapManager,
-        tun::TunManager,
-    },
+    fullmesh::{DeviceManager, FullMesh, registry::Registry, tap::TapManager, tun::TunManager},
     mesh::{Mesh, igp::Igp},
 };
 use anyhow::{Result, bail};
@@ -31,6 +28,7 @@ mod errors;
 mod fullmesh;
 mod mesh;
 mod state;
+mod transport;
 mod uapi;
 mod utils;
 
@@ -57,12 +55,10 @@ struct Args {
     listen: SocketAddr,
     #[clap(env, long, short, value_delimiter = ',')]
     servers: Vec<String>,
-    #[clap(env, long, short, value_parser = parse_rtc_ice_server, value_delimiter = ',')]
-    ice_servers: Vec<IceServer>,
+    #[clap(env, long, alias = "ice-servers", value_delimiter = ',')]
+    stun_servers: Vec<String>,
     #[clap(env, long, short, value_parser = AnyIpCidr::from_str, value_delimiter = ',')]
     candidate_filter_prefixes: Vec<AnyIpCidr>,
-    #[clap(env, long, default_value_t = false)]
-    encrypt_local_packets: bool,
     #[clap(
         env,
         long,
@@ -87,24 +83,6 @@ struct Args {
     tap_interface_name: String,
 }
 
-fn parse_rtc_ice_server(input: &str) -> Result<IceServer> {
-    let parts: Vec<_> = input.split('|').collect();
-    if parts.len() == 1 {
-        Ok(IceServer {
-            url: parts[0].to_string(),
-            ..Default::default()
-        })
-    } else if parts.len() == 3 {
-        Ok(IceServer {
-            url: parts[0].to_string(),
-            username: Some(parts[1].to_string()),
-            credential: Some(parts[2].to_string()),
-        })
-    } else {
-        bail!("Unexpected ice server: {input}");
-    }
-}
-
 fn default_name() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|name| name.trim().to_owned())
@@ -126,8 +104,7 @@ fn ipv6_address(prefix: Ipv6Cidr, id: u64) -> Result<Ipv6Addr> {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,rustrtc=off")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
     let args = Args::parse();
@@ -179,14 +156,9 @@ async fn main() -> Result<()> {
                     mtu: 1280,
                     listen: args.listen.to_string(),
                     ctl_path: ctl_path.display().to_string(),
-                    encrypt_local_packets: args.encrypt_local_packets,
                     packet_information: args.enable_packet_information,
                     mpls: args.enable_mpls,
-                    ice_servers: args
-                        .ice_servers
-                        .iter()
-                        .map(|server| server.url.clone())
-                        .collect(),
+                    stun_servers: args.stun_servers.clone(),
                     candidate_filter_prefixes: args
                         .candidate_filter_prefixes
                         .iter()
@@ -220,17 +192,21 @@ async fn main() -> Result<()> {
                         args.ipv6_subnet,
                     )?)))
                 };
+                let transport = Arc::new(
+                    crate::transport::Transport::gather(crate::transport::TransportConfig {
+                        stun_servers: args
+                            .stun_servers
+                            .iter()
+                            .map(|server| crate::transport::StunServer::parse(server))
+                            .collect::<Result<Vec<_>>>()?,
+                        candidate_filter_prefixes: args.candidate_filter_prefixes.clone(),
+                        ..Default::default()
+                    })
+                    .await?,
+                );
                 let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;
-                let fm = FullMesh::new(
-                    id,
-                    mesh.clone(),
-                    registry.clone(),
-                    dm.clone(),
-                    args.ice_servers,
-                    args.candidate_filter_prefixes,
-                    args.encrypt_local_packets,
-                )
-                .await?;
+                let fm = FullMesh::new(id, mesh.clone(), registry.clone(), dm.clone(), transport)
+                    .await?;
                 let _uapi =
                     Uapi::new(mesh, igp, fm, registry, mgr, info, started_at, ctl_path).await?;
 

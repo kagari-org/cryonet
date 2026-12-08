@@ -28,7 +28,7 @@ use crate::{
     errors::CryonetError,
     fullmesh::{
         DeviceManager, IpMap,
-        ice::{IceReceiver, IceSender},
+        path::{PathReceiver, PathSender},
     },
     mesh::packet::NodeId,
     utils::{delayed_interval, enable_mpls_input, jitter, random_mac},
@@ -124,8 +124,8 @@ impl DeviceManager for TapManager {
     async fn connected(
         &mut self,
         node_id: NodeId,
-        sender: IceSender,
-        receiver: IceReceiver,
+        sender: PathSender,
+        receiver: PathReceiver,
     ) -> Result<()> {
         let peer_mac = self.mac(node_id);
         self.send_msg_tx
@@ -188,7 +188,7 @@ impl Drop for TapManager {
 
 enum SendLoopMessage {
     Stop,
-    Connected(NodeId, [u8; 6], Box<IceSender>),
+    Connected(NodeId, [u8; 6], Box<PathSender>),
     Disconnected(NodeId),
 }
 
@@ -411,13 +411,13 @@ impl TapContext {
 
 #[derive(Default)]
 struct Peers {
-    senders: HashMap<NodeId, Box<IceSender>>,
+    senders: HashMap<NodeId, Box<PathSender>>,
     by_node: HashMap<NodeId, [u8; 6]>,
     by_mac: HashMap<[u8; 6], NodeId>,
 }
 
 impl Peers {
-    fn connect(&mut self, node_id: NodeId, mac: [u8; 6], sender: Box<IceSender>) {
+    fn connect(&mut self, node_id: NodeId, mac: [u8; 6], sender: Box<PathSender>) {
         self.by_node.insert(node_id, mac);
         self.by_mac.insert(mac, node_id);
         self.senders.insert(node_id, sender);
@@ -442,7 +442,7 @@ impl Peers {
 async fn recv_loop(
     enable_packet_information: bool,
     peer_id: NodeId,
-    mut receiver: IceReceiver,
+    mut receiver: PathReceiver,
     device: Arc<AsyncDevice>,
     device_mac: [u8; 6],
     peer_mac: [u8; 6],

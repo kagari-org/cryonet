@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     connection::ConnManagerHandle,
-    fullmesh::{manager::FullMeshHandle, registry::RegistryHandle},
+    fullmesh::{FullMeshHandle, registry::RegistryHandle},
     mesh::{
         MeshHandle,
         igp::IgpHandle,

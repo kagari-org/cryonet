@@ -41,7 +41,7 @@ now() { date +%s%N; }
 secs() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.2f", (a-b)/1e9}'; }
 
 export TOKIO_WORKER_THREADS="$WORKERS"
-export RUST_LOG="${RUST_LOG:-info,rustrtc=off}"
+export RUST_LOG="${RUST_LOG:-info}"
 
 declare -A T0 TRT NEXT
 cleanup() {

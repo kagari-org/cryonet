@@ -452,21 +452,13 @@ fn print_info(info: DaemonInfo) {
     kv("MTU", info.mtu);
     kv("LISTEN", info.listen);
     kv(
-        "ENCRYPT",
-        if info.encrypt_local_packets {
-            "on"
-        } else {
-            "off"
-        },
-    );
-    kv(
         "PACKET INFO",
         if info.packet_information { "on" } else { "off" },
     );
     kv("MPLS", if info.mpls { "on" } else { "off" });
     kv("CONTROL", info.ctl_path);
     kv("LOCAL IPS", join_or_dash(&info.local_ips));
-    kv("ICE SERVERS", join_or_dash(&info.ice_servers));
+    kv("STUN SERVERS", join_or_dash(&info.stun_servers));
     kv("FILTERS", join_or_dash(&info.candidate_filter_prefixes));
 }
 
