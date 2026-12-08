@@ -448,7 +448,14 @@ fn print_info(info: DaemonInfo) {
     kv("NODE", node);
     kv("UPTIME", format_ms(info.uptime_ms as i64));
     kv("INTERFACE", info.interface);
-    kv("MTU", info.mtu);
+    kv(
+        "MTU",
+        if info.mtu == 0 {
+            "auto".to_owned()
+        } else {
+            info.mtu.to_string()
+        },
+    );
     kv("LISTEN", info.listen);
     kv(
         "PACKET INFO",

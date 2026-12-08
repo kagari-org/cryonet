@@ -14,6 +14,10 @@ use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
 use tracing::debug;
 
+const DEFAULT_UNDERLAY_MTU: u16 = 1500;
+const ENCRYPTED_OVERHEAD: u16 = 4 + 16 + 28;
+const PLAINTEXT_OVERHEAD: u16 = 4 + 28;
+
 use crate::transport::RouteHandle;
 use crate::{mesh::packet::NodeId, utils::Instant};
 
@@ -111,6 +115,15 @@ impl PathSender {
 
     fn should_encrypt(&self) -> bool {
         self.encrypt_local || !is_private(self.route.remote())
+    }
+
+    pub(crate) fn tun_mtu(&self) -> u16 {
+        let overhead = if self.should_encrypt() {
+            ENCRYPTED_OVERHEAD
+        } else {
+            PLAINTEXT_OVERHEAD
+        };
+        DEFAULT_UNDERLAY_MTU.saturating_sub(overhead)
     }
 
     fn sync_key(&mut self) -> Result<bool> {

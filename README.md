@@ -18,6 +18,8 @@ STUN servers can be configured with `--stun-servers stun:host[:port][,...]`. See
 
 By default Cryonet creates one TUN interface per peer. Use `--interface-prefix` to control the interface name prefix.
 
+`--mtu` overrides the automatically calculated TUN MTU. Without it, Cryonet assumes a 1500-byte underlay MTU.
+
 `--ipv6-prefix` can assign a per-node IPv6 address. By default the address is configured as a /128 and peer reachability is left to the routing protocol; use `--ipv6-subnet 64` if the address should be on-link.
 
 ## TLS

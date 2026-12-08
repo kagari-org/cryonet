@@ -35,6 +35,7 @@ pub(crate) struct TunManager {
     ipv6_subnet: u8,
     keepalive_interval: Duration,
     batch: bool,
+    mtu: Option<u16>,
 
     devices: HashMap<NodeId, Weak<AsyncDevice>>,
     tasks: HashMap<NodeId, watch::Sender<bool>>,
@@ -93,6 +94,7 @@ impl TunManager {
         enable_mpls: bool,
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
+        mtu: Option<u16>,
     ) -> Result<TunManager> {
         Self::new_with_parameters(
             interface_prefix,
@@ -101,6 +103,7 @@ impl TunManager {
             ipv6,
             ipv6_subnet,
             Duration::from_secs(3),
+            mtu,
         )
     }
 
@@ -111,6 +114,7 @@ impl TunManager {
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
         keepalive_interval: Duration,
+        mtu: Option<u16>,
     ) -> Result<TunManager> {
         validate_interface_prefix(&interface_prefix)?;
         Ok(TunManager {
@@ -120,22 +124,26 @@ impl TunManager {
             ipv6,
             ipv6_subnet,
             keepalive_interval,
+            mtu,
             batch: cfg!(target_os = "linux") && !enable_packet_information,
             devices: HashMap::new(),
             tasks: HashMap::new(),
         })
     }
 
-    fn create_device(&mut self, node_id: NodeId) -> Result<Arc<AsyncDevice>> {
+    fn create_device(&mut self, node_id: NodeId, mtu: u16) -> Result<Arc<AsyncDevice>> {
         self.devices.retain(|_, device| device.strong_count() > 0);
         if let Some(device) = self.devices.get(&node_id).and_then(Weak::upgrade) {
+            if device.mtu()? != mtu {
+                device.set_mtu(mtu)?;
+            }
             return Ok(device);
         }
         let name = interface_name(&self.interface_prefix, node_id);
         let mut batch = self.batch;
         let device = loop {
             let mut builder = DeviceBuilder::new()
-                .mtu(1280)
+                .mtu(mtu)
                 .name(name.clone())
                 .enable(true);
             #[cfg(target_os = "linux")]
@@ -185,7 +193,8 @@ impl TunManager {
         if let Some(stop) = self.tasks.remove(&node_id) {
             let _ = stop.send(true);
         }
-        let dev_send = self.create_device(node_id)?;
+        let mtu = self.mtu.unwrap_or_else(|| sender.tun_mtu());
+        let dev_send = self.create_device(node_id, mtu)?;
         let dev_recv = dev_send.clone();
         let stop_tx = watch::channel(false).0;
         if self.batch {
@@ -253,7 +262,8 @@ async fn send_loop(
     device: Arc<AsyncDevice>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut buf = [0u8; 2000];
+    let mtu = device.mtu().unwrap_or(1500) as usize;
+    let mut buf = vec![0u8; mtu];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
     // We use a single byte as keepalive packet, which is guaranteed to be smaller than any valid packet.
     let keepalive = Bytes::from_static(&[0u8; 1]);
@@ -289,6 +299,7 @@ async fn recv_loop(
     device: Arc<AsyncDevice>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let mtu = device.mtu().unwrap_or(1500) as usize;
     loop {
         select! {
             _ = stop.changed() => break,
@@ -312,7 +323,7 @@ async fn recv_loop(
                     debug!("Received keepalive packet from node {node_id:X}");
                     continue;
                 }
-                if packet.len() > 2000 {
+                if packet.len() > mtu {
                     warn!("Dropping oversized packet from node {node_id:X}: {} bytes", packet.len());
                     continue;
                 }
@@ -333,7 +344,8 @@ async fn send_loop_batch(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut original = vec![0u8; VIRTIO_NET_HDR_LEN + 65535];
-    let mut bufs = vec![vec![0u8; 2048]; IDEAL_BATCH_SIZE];
+    let mtu = device.mtu().unwrap_or(1500) as usize;
+    let mut bufs = vec![vec![0u8; mtu.max(2048)]; IDEAL_BATCH_SIZE];
     let mut sizes = vec![0usize; IDEAL_BATCH_SIZE];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
     let keepalive = Bytes::from_static(&[0u8; 1]);
@@ -382,6 +394,7 @@ async fn recv_loop_batch(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut gro = GROTable::default();
+    let mtu = device.mtu().unwrap_or(1500) as usize;
     loop {
         select! {
             _ = stop.changed() => break,
@@ -398,7 +411,7 @@ async fn recv_loop_batch(
                 };
                 let mut bufs = packets
                     .into_iter()
-                    .filter(|packet| packet.len() > 1 && packet.len() <= 2000)
+                    .filter(|packet| packet.len() > 1 && packet.len() <= mtu)
                     .map(|packet| {
                         let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
                         buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(&packet);

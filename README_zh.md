@@ -16,6 +16,8 @@ Cryonet 是一个去中心化组网工具。节点通过 WebSocket 交换控制�
 
 默认情况下，Cryonet 为每个对端创建一个 TUN 接口。可以使用 `--interface-prefix` 控制接口名前缀。
 
+`--mtu` 可以直接指定 TUN 接口 MTU；不指定时按外层 1500 字节 MTU 自动计算。
+
 `--ipv6-prefix` 可以为每个节点分配 IPv6 地址。地址默认按 /128 配置，对端可达性交给路由协议处理；如果希望地址以 on-link 方式配置，可以加 `--ipv6-subnet 64`。
 
 ## TLS

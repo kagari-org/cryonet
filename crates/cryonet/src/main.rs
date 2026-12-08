@@ -76,6 +76,9 @@ struct Args {
     ipv6_subnet: u8,
     #[clap(env, long)]
     ctl_path: Option<PathBuf>,
+    /// TUN interface MTU. Defaults to the value computed from a 1500-byte underlay.
+    #[clap(env, long, value_parser = clap::value_parser!(u16).range(576..=65535))]
+    mtu: Option<u16>,
     /// Disable encryption for private-network peers (insecure).
     #[clap(env, long, default_value_t = false)]
     no_encrypt_local: bool,
@@ -145,7 +148,7 @@ async fn main() -> Result<()> {
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                     uptime_ms: 0,
                     interface: format!("{}<id>", args.interface_prefix),
-                    mtu: 1280,
+                    mtu: u32::from(args.mtu.unwrap_or(0)),
                     listen: args.listen.to_string(),
                     ctl_path: ctl_path.display().to_string(),
                     packet_information: args.enable_packet_information,
@@ -172,6 +175,7 @@ async fn main() -> Result<()> {
                     args.enable_mpls,
                     ipv6,
                     args.ipv6_subnet,
+                    args.mtu,
                 )?));
                 let transport = Arc::new(
                     crate::transport::Transport::gather(crate::transport::TransportConfig {
