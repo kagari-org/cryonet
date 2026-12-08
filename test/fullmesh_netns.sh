@@ -5,6 +5,7 @@
 #   N=4            number of nodes (2..10)
 #   CHURN=0        restart node N this many times and check RSS/reconvergence
 #   HOLD=0         keep the mesh running this many seconds after the checks
+#   TOKEN=         shared token for mutual link authentication
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,6 +15,9 @@ N=${N:-4}
 CHURN=${CHURN:-0}
 HOLD=${HOLD:-0}
 WAIT_MESH=${WAIT_MESH:-120}
+TOKEN=${TOKEN:-}
+AUTH=off
+[ -n "$TOKEN" ] && AUTH=on
 OUT=${OUT:-$ROOT/test/results/fullmesh-${N}node-$(date +%Y%m%d-%H%M%S)}
 BR=br-fm-$$
 TA=10.100.0.1
@@ -48,6 +52,7 @@ start_node() {
     if [ "$i" -ne 1 ]; then
         extra=(--servers ws://10.0.0.1:2333)
     fi
+    [ -n "$TOKEN" ] && extra+=(--token "$TOKEN")
     RUST_LOG=warn ip netns exec "$ns" "$BIN" \
         --id "$i" --interface-prefix "$prefix" \
         --listen "10.0.0.$i:2333" --ctl-path "$OUT/node$i.ctl" \
@@ -60,6 +65,7 @@ ip link add "$BR" type bridge
 ip addr add 10.0.0.254/24 dev "$BR"
 ip link set "$BR" up
 
+log "N=$N auth=$AUTH"
 for i in $(seq 1 "$N"); do
     ns="fm$i-$$"
     ip netns add "$ns"

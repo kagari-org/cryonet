@@ -49,6 +49,10 @@ struct Args {
     /// File used by `--persist-id`; ignored when `--persist-id` is not set.
     #[clap(env, long, value_name = "FILE")]
     persist_id_file: Option<PathBuf>,
+    /// Shared token for mutual authentication of WebSocket links.
+    ///
+    /// Every node in the mesh must use the same token. It is never sent over
+    /// the wire; peers prove knowledge of it with an HMAC challenge-response.
     #[clap(env, long, short)]
     token: Option<String>,
     #[clap(env, long, short, default_value = "0.0.0.0:2333")]

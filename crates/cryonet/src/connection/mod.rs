@@ -6,26 +6,24 @@ use std::{
 };
 
 use crate::{
-    connection::link::new_tungstenite_ws_link,
+    connection::{
+        auth::{Role, authenticate},
+        link::new_tungstenite_ws_link,
+    },
     mesh::{MeshHandle, packet::NodeId},
 };
 use anyhow::{Error, Result, bail};
-use bytes::Bytes;
 use cryonet_uapi::ServerInfo;
-use futures::{SinkExt, StreamExt};
 use sactor::sactor;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
-};
-use tokio_tungstenite::{WebSocketStream, accept_async, connect_async};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, connect_async};
 
 use crate::utils::{Interval, delayed_interval, jitter, timeout};
 
+mod auth;
 pub(crate) mod link;
 
 pub(crate) struct ConnManager {
@@ -42,29 +40,6 @@ pub(crate) struct ConnManager {
     connecting: Arc<Mutex<HashSet<String>>>,
 
     listener: TcpListener,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AuthPacket {
-    token: Option<String>,
-    node_id: NodeId,
-}
-
-async fn handshake<T>(
-    ws: &mut WebSocketStream<T>,
-    auth: AuthPacket,
-    peer: &str,
-) -> Result<AuthPacket>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-{
-    use tokio_tungstenite::tungstenite::Message;
-    ws.send(Message::Binary(Bytes::from(serde_json::to_vec(&auth)?)))
-        .await?;
-    match ws.next().await {
-        Some(Ok(Message::Binary(bytes))) => Ok(serde_json::from_slice(&bytes)?),
-        _ => bail!("Failed to receive authentication response from {peer}"),
-    }
 }
 
 #[sactor(pub(crate))]
@@ -187,14 +162,11 @@ impl ConnManager {
 
         info!("Connecting to server {server} ...");
         let (mut ws, _) = connect_async(server.as_str()).await?;
-        let AuthPacket {
-            node_id: neigh_id, ..
-        } = handshake(
+        let neigh_id = authenticate(
             &mut ws,
-            AuthPacket {
-                token: token.clone(),
-                node_id: id,
-            },
+            id,
+            Role::Client,
+            token.as_deref(),
             &format!("server {server}"),
         )
         .await?;
@@ -230,32 +202,26 @@ impl ConnManager {
         };
         let auth = timeout(
             connect_timeout,
-            handshake(
+            authenticate(
                 &mut ws,
-                AuthPacket {
-                    token: None,
-                    node_id: id,
-                },
+                id,
+                Role::Server,
+                self.token.as_deref(),
                 &format!("connection at {addr}"),
             ),
         )
         .await;
-        let AuthPacket {
-            token: neigh_token,
-            node_id: neigh_id,
-        } = match auth {
-            Ok(auth) => auth?,
-            Err(_) => bail!("Timed out waiting for authentication from {addr}"),
-        };
-        if let Some(token) = &self.token {
-            match neigh_token {
-                Some(neigh_token) if neigh_token == *token => {}
-                _ => {
-                    let _ = ws.close(None).await;
-                    bail!("Connection from {addr} provided invalid authentication token",);
-                }
+        let neigh_id = match auth {
+            Ok(Ok(neigh_id)) => neigh_id,
+            Ok(Err(err)) => {
+                let _ = ws.close(None).await;
+                return Err(err);
             }
-        }
+            Err(_) => {
+                let _ = ws.close(None).await;
+                bail!("Timed out waiting for authentication from {addr}");
+            }
+        };
         let (sink, stream) = new_tungstenite_ws_link(ws);
         let added = self
             .mesh

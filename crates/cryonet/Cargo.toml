@@ -30,6 +30,7 @@ tokio-tungstenite = { version = "0.28.0", features = ["rustls-tls-webpki-roots"]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 p256 = { version = "0.14.0-rc.8", features = ["serde", "ecdh", "getrandom", "std"] }
 aes-gcm = "0.10.3"
+hmac = "0.13.0"
 sha2 = "0.11.0"
 libc = "0.2"
 netlink-packet-core = "0.8"

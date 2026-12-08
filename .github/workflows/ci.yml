@@ -38,6 +38,7 @@ jobs:
           sudo DURATION=2 SKIP_BASE=1 UDP=0 CPU1=0 CPU2=0 CPIC=0 CPIS=0 timeout --kill-after=10 300 test/run-netns.sh test/bw_tun_2node.sh
           sudo DURATION=2 timeout --kill-after=10 300 test/run-netns.sh test/bw_nat_turn_2node.sh
           sudo N=5 HOLD=5 STABLE=4 MAX_WAIT=120 timeout --kill-after=10 300 test/run-netns.sh test/control_plane_netns.sh
+          sudo timeout --kill-after=10 120 test/run-netns.sh test/auth_netns.sh
       - name: Upload netns results
         if: always()
         uses: actions/upload-artifact@v4

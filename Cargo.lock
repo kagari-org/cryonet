@@ -445,6 +445,7 @@ dependencies = [
  "cryonet-uapi",
  "dyn-clone",
  "futures",
+ "hmac 0.13.0",
  "libc",
  "netlink-packet-core 0.8.2",
  "netlink-packet-route 0.28.0",

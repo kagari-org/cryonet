@@ -5,7 +5,8 @@
 #
 # Env: N, TOPO=star|tree|hubs, HUBS (hub count), MODE=all|one (leaf attachment),
 #      DELAY (e.g. 50ms), LOSS (e.g. 1%), HOLD, STABLE,
-#      MAX_WAIT, POLL, OUT, BIN, CRYOC, TOKIO_WORKER_THREADS
+#      MAX_WAIT, POLL, OUT, BIN, CRYOC, TOKIO_WORKER_THREADS,
+#      TOKEN (enables mutual link authentication)
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,6 +21,9 @@ EDGE=${EDGE:-2}
 BORDER=${BORDER:-leaf}
 DELAY=${DELAY:-}
 LOSS=${LOSS:-}
+TOKEN=${TOKEN:-}
+AUTH=off
+[ -n "$TOKEN" ] && AUTH=on
 HOLD=${HOLD:-30}
 STABLE=${STABLE:-15}
 MAX_WAIT=${MAX_WAIT:-300}
@@ -62,7 +66,7 @@ trap cleanup EXIT INT TERM
 [ -x "$CRYOC" ] || { echo "missing $CRYOC"; exit 1; }
 
 cleanup
-log "N=$N topo=$TOPO hubs=$HUBS mode=$MODE regions=$REGIONS edge=$EDGE border=$BORDER delay=${DELAY:-none} loss=${LOSS:-none} workers=$WORKERS out=$OUT"
+log "N=$N topo=$TOPO hubs=$HUBS mode=$MODE regions=$REGIONS edge=$EDGE border=$BORDER delay=${DELAY:-none} loss=${LOSS:-none} auth=$AUTH workers=$WORKERS out=$OUT"
 
 ip link add "$BR" type bridge
 ip link set "$BR" up
@@ -156,8 +160,10 @@ start_node() {
     # The daemon no longer exposes --disable-fullmesh / --disable-registry:
     # filtering out every ICE candidate keeps the data plane from forming, so
     # only the WebSocket control plane is exercised.
+    local auth=()
+    [ -n "$TOKEN" ] && auth=(--token "$TOKEN")
     ip netns exec "cr$i" "$BIN" \
-        --candidate-filter-prefixes 0.0.0.0/0,::/0 --listen 0.0.0.0:2333 --ctl-path "$OUT/node$i.ctl" "${args[@]}" \
+        --candidate-filter-prefixes 0.0.0.0/0,::/0 --listen 0.0.0.0:2333 --ctl-path "$OUT/node$i.ctl" "${args[@]}" "${auth[@]}" \
         >"$OUT/node$i.log" 2>&1 &
     T0[$i]=$(now)
     NEXT[$i]=0
