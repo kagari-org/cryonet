@@ -32,10 +32,11 @@ fn default_id_path(ctl_path: &Path) -> PathBuf {
 
 /// Loads the persisted node ID, creating it when the file is missing or empty.
 ///
-/// The ID file is locked exclusively while it is read or created so that
-/// concurrent daemons sharing the path converge on one value. The winner
-/// publishes a fully written file with `rename`; a process that opened the
-/// replaced inode re-reads the path after acquiring the lock.
+/// The ID file may be shared by the two daemons of an A/B run. It is locked
+/// exclusively while it is read or created so that concurrent starts converge
+/// on one value: the winner publishes a fully written file with `rename`, and
+/// a process that opened the replaced inode re-reads the path after acquiring
+/// the lock.
 fn load_or_create_id(path: &Path) -> Result<NodeId> {
     let file = open_id_file(path)?;
     // Holding the file until this function returns keeps the lock held.
@@ -184,6 +185,8 @@ mod tests {
     fn concurrent_loads_converge_on_one_id() {
         use std::sync::{Arc, Barrier};
 
+        // An A/B run starts both daemons against the same ID file; use more
+        // threads to stress the same path.
         const THREADS: usize = 8;
         for empty in [false, true] {
             for _ in 0..16 {
