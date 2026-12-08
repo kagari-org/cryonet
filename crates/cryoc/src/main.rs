@@ -542,7 +542,8 @@ fn print_stats(stats: Stats) {
 
 #[derive(Debug, Parser)]
 struct Args {
-    #[arg(short)]
+    /// Path to the Cryonet control socket.
+    #[arg(short, long, env, value_name = "FILE")]
     ctl_path: Option<PathBuf>,
     #[clap(subcommand)]
     subcommand: Subcommand,

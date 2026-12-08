@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = { version = "1.0.101", features = ["backtrace"] }
-clap = { version = "4.5.57", features = ["derive"] }
+clap = { version = "4.5.57", features = ["derive", "env"] }
 clap-num = "1.2.0"
 cryonet-uapi = { path = "../cryonet-uapi" }
 serde_json = "1.0.149"
