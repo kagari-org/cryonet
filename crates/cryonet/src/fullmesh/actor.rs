@@ -18,9 +18,10 @@ use tracing::{debug, warn};
 
 use crate::{
     fullmesh::{
-        ControlMessage, DeviceManager, NotifyFn, is_initiator,
+        ControlMessage, NotifyFn, is_initiator,
         path::ProbeRole,
         peer::{PeerAction, PeerConfig, PeerEvent, PeerMachine},
+        tun::TunManager,
     },
     mesh::{
         MeshHandle,
@@ -34,7 +35,7 @@ pub(crate) struct FullMesh {
     session: u64,
     mesh: MeshHandle,
     registry: crate::fullmesh::registry::RegistryHandle,
-    dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+    dm: Rc<Mutex<TunManager>>,
     transport: Arc<Transport>,
 
     peers: HashMap<NodeId, PeerMachine>,
@@ -82,7 +83,7 @@ impl FullMesh {
         id: NodeId,
         mesh: MeshHandle,
         registry: crate::fullmesh::registry::RegistryHandle,
-        dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+        dm: Rc<Mutex<TunManager>>,
         transport: Arc<Transport>,
     ) -> Result<FullMeshHandle> {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);

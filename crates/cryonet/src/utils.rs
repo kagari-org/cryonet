@@ -49,12 +49,6 @@ pub(crate) fn random_below(bound: usize) -> usize {
     }
 }
 
-pub(crate) fn random_mac() -> [u8; 6] {
-    let mut mac: [u8; 6] = rand::random();
-    mac[0] = (mac[0] & 0xfc) | 0x02;
-    mac
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

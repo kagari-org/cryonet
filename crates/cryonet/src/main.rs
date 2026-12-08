@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     connection::ConnManager,
-    fullmesh::{DeviceManager, FullMesh, registry::Registry, tap::TapManager, tun::TunManager},
+    fullmesh::{FullMesh, registry::Registry, tun::TunManager},
     mesh::{Mesh, igp::Igp},
 };
 use anyhow::{Result, bail};
@@ -76,11 +76,6 @@ struct Args {
     ipv6_subnet: u8,
     #[clap(env, long)]
     ctl_path: Option<PathBuf>,
-
-    #[clap(env, long, default_value_t = false)]
-    tap_mode: bool,
-    #[clap(env, long, default_value = "cn0")]
-    tap_interface_name: String,
 }
 
 fn default_name() -> String {
@@ -141,18 +136,12 @@ async fn main() -> Result<()> {
                     .ipv6_prefix
                     .map(|prefix| ipv6_address(prefix, id))
                     .transpose()?;
-                let (mode, interface) = if args.tap_mode {
-                    ("tap".to_owned(), args.tap_interface_name.clone())
-                } else {
-                    ("tun".to_owned(), format!("{}<id>", args.interface_prefix))
-                };
                 let info = DaemonInfo {
                     id,
                     name: name.clone(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                     uptime_ms: 0,
-                    mode,
-                    interface,
+                    interface: format!("{}<id>", args.interface_prefix),
                     mtu: 1280,
                     listen: args.listen.to_string(),
                     ctl_path: ctl_path.display().to_string(),
@@ -174,24 +163,13 @@ async fn main() -> Result<()> {
                 let mgr = ConnManager::new(id, mesh.clone(), args.token, args.servers, args.listen)
                     .await?;
                 let ips = Arc::new(Mutex::new(HashMap::new()));
-                let dm: Rc<Mutex<Box<dyn DeviceManager>>> = if args.tap_mode {
-                    Rc::new(Mutex::new(Box::new(TapManager::new(
-                        args.tap_interface_name,
-                        args.enable_packet_information,
-                        args.enable_mpls,
-                        ips.clone(),
-                        ipv6,
-                        args.ipv6_subnet,
-                    )?)))
-                } else {
-                    Rc::new(Mutex::new(Box::new(TunManager::new(
-                        args.interface_prefix,
-                        args.enable_packet_information,
-                        args.enable_mpls,
-                        ipv6,
-                        args.ipv6_subnet,
-                    )?)))
-                };
+                let dm = Rc::new(Mutex::new(TunManager::new(
+                    args.interface_prefix,
+                    args.enable_packet_information,
+                    args.enable_mpls,
+                    ipv6,
+                    args.ipv6_subnet,
+                )?));
                 let transport = Arc::new(
                     crate::transport::Transport::gather(crate::transport::TransportConfig {
                         stun_servers: args

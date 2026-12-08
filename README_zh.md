@@ -1,6 +1,6 @@
 # Cryonet
 
-Cryonet 是一个去中心化组网工具。节点通过 WebSocket 交换控制信息，并建立直连 UDP 数据通道；Cryonet 会创建 TUN/TAP 接口，让节点像在同一个本地网络中一样通信。它通常与 OSPF、Babel 等路由协议配合使用。
+Cryonet 是一个去中心化组网工具。节点通过 WebSocket 交换控制信息，并建立直连 UDP 数据通道；Cryonet 会创建 TUN 接口，让节点像在同一个本地网络中一样通信。它通常与 OSPF、Babel 等路由协议配合使用。
 
 连接是直连的，没有中继或 TURN 回退。NAT 较严格的网络应至少包含一个公网可达节点。数据流量会加密。
 
@@ -12,9 +12,9 @@ Cryonet 是一个去中心化组网工具。节点通过 WebSocket 交换控制�
 
 可以通过 `--stun-servers stun:host[:port][,...]` 配置 STUN 服务器。完整选项请查看 `--help`。
 
-## TUN 与 TAP 模式
+## TUN 模式
 
-默认情况下，Cryonet 为每个对端创建一个 TUN 接口。TAP 模式则只创建一个 TAP 接口；该接口不能桥接到其他网络接口。
+默认情况下，Cryonet 为每个对端创建一个 TUN 接口。可以使用 `--interface-prefix` 控制接口名前缀。
 
 `--ipv6-prefix` 可以为每个节点分配 IPv6 地址。地址默认按 /128 配置，对端可达性交给路由协议处理；如果希望地址以 on-link 方式配置，可以加 `--ipv6-subnet 64`。
 

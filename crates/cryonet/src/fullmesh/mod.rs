@@ -1,7 +1,6 @@
 use std::{collections::HashMap, future::Future, net::IpAddr, pin::Pin};
 
 use anyhow::Result;
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -14,11 +13,9 @@ pub(crate) mod path;
 pub(crate) mod peer;
 pub(crate) mod registry;
 pub(crate) mod session;
-pub(crate) mod tap;
 pub(crate) mod tun;
 
 pub(crate) use actor::{FullMesh, FullMeshHandle};
-pub(crate) use path::{PathReceiver, PathSender};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum ControlMessage {
@@ -67,24 +64,6 @@ pub(crate) struct IpEntry {
 }
 
 pub(crate) type IpMap = HashMap<IpAddr, IpEntry>;
-
-#[async_trait(?Send)]
-pub(crate) trait DeviceManager {
-    async fn connected(
-        &mut self,
-        node_id: NodeId,
-        sender: PathSender,
-        receiver: PathReceiver,
-    ) -> Result<()>;
-    async fn disconnected(&mut self, node_id: NodeId) -> Result<()>;
-    async fn ips(&self) -> Result<Vec<IpAddr>>;
-    fn interface(&self, _node_id: NodeId) -> Option<String> {
-        None
-    }
-    async fn neighbor_changed(&mut self, _ip: IpAddr) -> Result<()> {
-        Ok(())
-    }
-}
 
 pub(crate) type NotifyFn =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;

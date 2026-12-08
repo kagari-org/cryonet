@@ -2,7 +2,7 @@
 
 [简体中文](README_zh.md)
 
-Cryonet is a decentralized networking daemon. It connects nodes over WebSocket for control, establishes direct UDP paths for data, and creates TUN/TAP interfaces so nodes can communicate as if they were on a local network. Cryonet is intended to be used together with a routing protocol such as OSPF or Babel.
+Cryonet is a decentralized networking daemon. It connects nodes over WebSocket for control, establishes direct UDP paths for data, and creates TUN interfaces so nodes can communicate as if they were on a local network. Cryonet is intended to be used together with a routing protocol such as OSPF or Babel.
 
 Connections are direct; there is no relay or TURN fallback. Networks with restrictive NAT should include at least one publicly reachable node. Data traffic is encrypted.
 
@@ -14,9 +14,9 @@ Cryonet generates a random node ID on every start by default. Use `--persist-id`
 
 STUN servers can be configured with `--stun-servers stun:host[:port][,...]`. See `--help` for the full set of options.
 
-## TUN and TAP modes
+## TUN mode
 
-By default Cryonet creates one TUN interface per peer. In TAP mode it creates a single TAP interface instead; that interface cannot be bridged to other network interfaces.
+By default Cryonet creates one TUN interface per peer. Use `--interface-prefix` to control the interface name prefix.
 
 `--ipv6-prefix` can assign a per-node IPv6 address. By default the address is configured as a /128 and peer reachability is left to the routing protocol; use `--ipv6-subnet 64` if the address should be on-link.
 

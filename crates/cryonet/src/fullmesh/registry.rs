@@ -19,7 +19,7 @@ use tokio::sync::{
 use tracing::{debug, error, warn};
 
 use crate::{
-    fullmesh::{DeviceManager, IpEntry, IpMap, NotifyFn},
+    fullmesh::{IpEntry, IpMap, NotifyFn, tun::TunManager},
     mesh::{
         MeshEvent, MeshHandle,
         packet::{NodeId, Packet, Payload},
@@ -55,7 +55,7 @@ pub(crate) struct Registry {
     id: NodeId,
     name: String,
     mesh: MeshHandle,
-    dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+    dm: Rc<Mutex<TunManager>>,
 
     packet_rx: mpsc::Receiver<Packet>,
     gossip_ticker: Interval,
@@ -82,7 +82,7 @@ impl Registry {
     pub(crate) async fn new(
         id: NodeId,
         mesh: MeshHandle,
-        dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+        dm: Rc<Mutex<TunManager>>,
         name: String,
         ips: Arc<Mutex<IpMap>>,
     ) -> Result<RegistryHandle> {
@@ -102,7 +102,7 @@ impl Registry {
     pub(crate) async fn new_with_parameters(
         id: NodeId,
         mesh: MeshHandle,
-        dm: Rc<Mutex<Box<dyn DeviceManager>>>,
+        dm: Rc<Mutex<TunManager>>,
         name: String,
         gossip_interval: Duration,
         node_timeout: Duration,
@@ -184,7 +184,6 @@ impl Registry {
     ) -> Result<()> {
         let now = Instant::now();
         let mut changed = Vec::new();
-        let mut moved = Vec::new();
         {
             let mut ips = self.ips.lock().await;
             for (id, node) in entries {
@@ -245,9 +244,6 @@ impl Registry {
                             seen: now,
                         },
                     );
-                    if previous.is_none_or(|previous| previous.node != *id) {
-                        moved.push(*ip);
-                    }
                     if let Some(previous) = previous
                         && previous.node != *id
                     {
@@ -260,16 +256,6 @@ impl Registry {
                 }
                 if is_changed {
                     changed.push((*id, node.clone()));
-                }
-            }
-        }
-        if !moved.is_empty() {
-            moved.sort();
-            moved.dedup();
-            let mut dm = self.dm.lock().await;
-            for ip in moved {
-                if let Err(err) = dm.neighbor_changed(ip).await {
-                    warn!("Failed to invalidate neighbor for {ip}: {err:?}");
                 }
             }
         }

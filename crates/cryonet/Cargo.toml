@@ -13,7 +13,6 @@ clap = { version = "4.5.54", features = ["derive", "env"] }
 clap-num = "1.2.0"
 dyn-clone = "1.0.20"
 futures = "0.3.31"
-pnet_packet = "0.35.0"
 rand = "0.9"
 sactor = "0.1.6"
 serde = { version = "1.0.228", features = ["derive"] }

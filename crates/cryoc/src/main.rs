@@ -447,7 +447,6 @@ fn print_info(info: DaemonInfo) {
     };
     kv("NODE", node);
     kv("UPTIME", format_ms(info.uptime_ms as i64));
-    kv("MODE", info.mode);
     kv("INTERFACE", info.interface);
     kv("MTU", info.mtu);
     kv("LISTEN", info.listen);

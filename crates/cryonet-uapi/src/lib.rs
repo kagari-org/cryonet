@@ -28,7 +28,6 @@ pub struct DaemonInfo {
     pub name: String,
     pub version: String,
     pub uptime_ms: u64,
-    pub mode: String,
     pub interface: String,
     pub mtu: u32,
     pub listen: String,

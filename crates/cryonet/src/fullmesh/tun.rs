@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{select, sync::watch};
 use tracing::{debug, error, warn};
@@ -16,10 +15,7 @@ use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use crate::{
     errors::CryonetError,
-    fullmesh::{
-        DeviceManager,
-        path::{PathReceiver, PathSender},
-    },
+    fullmesh::path::{PathReceiver, PathSender},
     mesh::packet::NodeId,
     utils::{delayed_interval, enable_mpls_input, jitter},
 };
@@ -179,9 +175,8 @@ impl TunManager {
     }
 }
 
-#[async_trait(?Send)]
-impl DeviceManager for TunManager {
-    async fn connected(
+impl TunManager {
+    pub(crate) async fn connected(
         &mut self,
         node_id: NodeId,
         sender: PathSender,
@@ -224,14 +219,14 @@ impl DeviceManager for TunManager {
         Ok(())
     }
 
-    async fn disconnected(&mut self, node_id: NodeId) -> Result<()> {
+    pub(crate) async fn disconnected(&mut self, node_id: NodeId) -> Result<()> {
         if let Some(stop_tx) = self.tasks.remove(&node_id) {
             let _ = stop_tx.send(true);
         }
         Ok(())
     }
 
-    async fn ips(&self) -> Result<Vec<IpAddr>> {
+    pub(crate) async fn ips(&self) -> Result<Vec<IpAddr>> {
         let mut result = Vec::new();
         for device in self.devices.values() {
             let Some(device) = device.upgrade() else {
@@ -243,7 +238,7 @@ impl DeviceManager for TunManager {
         Ok(result)
     }
 
-    fn interface(&self, node_id: NodeId) -> Option<String> {
+    pub(crate) fn interface(&self, node_id: NodeId) -> Option<String> {
         self.devices
             .get(&node_id)
             .and_then(|device| device.upgrade())
