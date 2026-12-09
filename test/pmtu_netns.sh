@@ -7,6 +7,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/release/cryonet}
 CRYOC=${CRYOC:-$ROOT/target/release/cryoc}
 UNDERLAY_MTU=${UNDERLAY_MTU:-1400}
+SHRINK_MTU=${SHRINK_MTU:-}
 PI=${PI:-0}
 OUT=${OUT:-$ROOT/test/results/pmtu-${UNDERLAY_MTU}-$(date +%Y%m%d-%H%M%S)}
 NS1="pm1-$$"
@@ -33,6 +34,7 @@ cleanup
 ip netns add "$NS1"
 ip netns add "$NS2"
 ip link add "$V1" type veth peer name "$V2"
+ip link set "$V1" netns "$NS1"
 ip link set "$V2" netns "$NS2"
 ip -n "$NS1" addr add 10.90.0.1/24 dev "$V1"
 ip -n "$NS2" addr add 10.90.0.2/24 dev "$V2"
@@ -110,6 +112,49 @@ if ! grep -qiE 'frag needed|message too long|packet too big' "$OUT/ping-$((expec
     log "oversized ping did not report a PMTU error"
     cat "$OUT/ping-$((expected - 27)).txt"
     exit 1
+fi
+
+if [ -n "$SHRINK_MTU" ]; then
+    log "shrinking underlay to $SHRINK_MTU and waiting for black-hole detection"
+    ip netns exec "$NS1" ping -i 0.2 -W 1 -M do -s $((expected - 28)) 10.100.0.2 \
+        >"$OUT/ping-shrink-before.txt" 2>&1 &
+    shrink_ping=$!
+    sleep 2
+    ip -n "$NS1" link set "$V1" mtu "$SHRINK_MTU"
+    ip -n "$NS2" link set "$V2" mtu "$SHRINK_MTU"
+
+    new_expected=$((SHRINK_MTU - 48 - PI * 4))
+    converged=0
+    for _ in $(seq 1 120); do
+        peers=$("$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>/dev/null || true)
+        if printf '%s' "$peers" | grep -q "$new_expected" \
+            && printf '%s' "$peers" | grep -q "confirmed"; then
+            converged=1
+            break
+        fi
+        sleep 0.5
+    done
+    kill "$shrink_ping" 2>/dev/null
+    wait "$shrink_ping" 2>/dev/null
+    if [ "$converged" -ne 1 ]; then
+        log "black-hole re-probe did not converge to $new_expected"
+        cat "$OUT/n1.log" "$OUT/n2.log"
+        "$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>&1 || true
+        exit 1
+    fi
+    "$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers >"$OUT/peers-shrunk.txt" 2>&1
+    ip netns exec "$NS1" ip route flush cache
+    ip netns exec "$NS2" ip route flush cache
+    if ! ping_ok $((new_expected - 28)); then
+        log "ping at shrunk path_mtu failed"
+        cat "$OUT/ping-$((new_expected - 28)).txt"
+        exit 1
+    fi
+    if ping_ok $((new_expected - 27)); then
+        log "oversized ping at shrunk path_mtu unexpectedly succeeded"
+        exit 1
+    fi
+    log "black-hole detection and re-probe OK"
 fi
 
 log "pmtu convergence, ICMP feedback, and data path OK"

@@ -78,6 +78,9 @@ struct Args {
     /// MPLS label/PW headroom reserved from the IP-side MTU.
     #[clap(env, long, default_value_t = 0)]
     mpls_headroom: u16,
+    /// Lower bound and black-hole fallback path MTU (default: IPv6 minimum).
+    #[clap(env, long, default_value_t = 1280, value_parser = clap::value_parser!(u16).range(576..=9000))]
+    pmtu_floor: u16,
     /// Disable path MTU probing and ICMP too-big generation.
     #[clap(env, long, default_value_t = false)]
     no_pmtu: bool,
@@ -199,6 +202,7 @@ async fn main() -> Result<()> {
                     args.enable_packet_information,
                     args.enable_mpls,
                     args.mpls_headroom,
+                    args.pmtu_floor,
                     ipv6,
                     args.ipv6_subnet,
                     args.mtu,

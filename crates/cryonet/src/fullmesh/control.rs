@@ -18,11 +18,10 @@ const KIND_ACK: u8 = 3;
 const KEEPALIVE_FRAME: [u8; HEADER_LEN] =
     [0, 0, 0, 0, b'C', b'N', b'C', b'T', VERSION, KIND_KEEPALIVE];
 
-pub(crate) const PMTU_FLOOR: u16 = 576;
-pub(crate) const PMTU_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const PMTU_INTERVAL: Duration = Duration::from_secs(600);
+pub(crate) const PMTU_CONFIRM_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 pub(crate) const PROBE_TRIES: u8 = 2;
-pub(crate) const PROBE_TICK: Duration = Duration::from_millis(100);
 const SEARCH_STEP: u16 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +203,14 @@ impl MtuSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    Search,
+    Confirm,
+}
+
 struct Probe {
+    kind: ProbeKind,
     token: u64,
     size: u16,
     deadline: Instant,
@@ -219,6 +225,8 @@ pub(crate) struct MtuProber {
     active: Option<Probe>,
     next_round: Instant,
     confirm: u8,
+    confirmed: bool,
+    confirm_due: Option<Instant>,
     snapshot: Arc<MtuSnapshot>,
 }
 
@@ -234,8 +242,18 @@ impl MtuProber {
             active: None,
             next_round: now,
             confirm: 0,
+            confirmed: false,
+            confirm_due: None,
             snapshot,
         }
+    }
+
+    pub(crate) fn on_data(&mut self, now: Instant) -> bool {
+        if !self.confirmed || self.active.is_some() || self.confirm_due.is_some() {
+            return false;
+        }
+        self.confirm_due = Some(now + PMTU_CONFIRM_INTERVAL);
+        true
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Bytes> {
@@ -249,35 +267,69 @@ impl MtuProber {
                 return Some(encode_probe(active.size, active.token));
             }
             let size = active.size;
+            let kind = active.kind;
             self.active = None;
-            self.confirm = 0;
-            self.hi = size.saturating_sub(1);
+            if kind == ProbeKind::Confirm {
+                self.confirmed = false;
+                self.confirm_due = None;
+                self.snapshot.set_limit(self.floor);
+                self.snapshot.set_state(MtuState::Searching);
+                self.lo = self.floor;
+                self.hi = size.saturating_sub(1);
+                self.confirm = 0;
+                self.next_round = now;
+            } else {
+                self.confirm = 0;
+                self.hi = size.saturating_sub(1);
+            }
         }
 
-        if now < self.next_round {
+        if now >= self.next_round {
+            self.confirmed = false;
+            self.confirm_due = None;
+            self.snapshot.set_state(MtuState::Searching);
+        } else if self.confirmed && self.confirm_due.is_some_and(|due| now >= due) {
+            self.confirm_due = None;
+            let size = self.snapshot.limit().unwrap_or(self.hi);
+            return Some(self.start(size, now, ProbeKind::Confirm));
+        } else {
             return None;
         }
+
         if self.hi < self.lo {
             self.fail(now);
             return None;
         }
         if self.hi - self.lo < SEARCH_STEP {
             if self.lo < self.hi {
-                return Some(self.start(self.hi, now));
+                return Some(self.start(self.hi, now, ProbeKind::Search));
             }
             if self.confirm >= 2 {
                 self.finish(now);
                 return None;
             }
-            return Some(self.start(self.lo, now));
+            return Some(self.start(self.lo, now, ProbeKind::Search));
         }
         let mid = self.lo + (self.hi - self.lo).div_ceil(2);
-        Some(self.start(mid, now))
+        Some(self.start(mid, now, ProbeKind::Search))
     }
 
-    fn start(&mut self, size: u16, now: Instant) -> Bytes {
+    pub(crate) fn next_wakeup(&self) -> Instant {
+        if let Some(active) = &self.active {
+            return active.deadline;
+        }
+        if self.confirmed {
+            return self
+                .confirm_due
+                .map_or(self.next_round, |due| due.min(self.next_round));
+        }
+        self.next_round
+    }
+
+    fn start(&mut self, size: u16, now: Instant, kind: ProbeKind) -> Bytes {
         let token = rand::random();
         self.active = Some(Probe {
+            kind,
             token,
             size,
             deadline: now + PROBE_TIMEOUT,
@@ -293,7 +345,14 @@ impl MtuProber {
         if active.token != token || active.size != size {
             return;
         }
+        let kind = active.kind;
         self.active = None;
+        if kind == ProbeKind::Confirm {
+            self.confirmed = true;
+            self.confirm_due = None;
+            self.snapshot.set_state(MtuState::Confirmed);
+            return;
+        }
         self.lo = self.lo.max(size);
         if self.hi - self.lo < SEARCH_STEP {
             self.confirm += 1;
@@ -309,6 +368,8 @@ impl MtuProber {
         self.lo = self.floor;
         self.hi = self.ceiling;
         self.confirm = 0;
+        self.confirmed = true;
+        self.confirm_due = None;
     }
 
     fn fail(&mut self, now: Instant) {
@@ -317,6 +378,8 @@ impl MtuProber {
         self.lo = self.floor;
         self.hi = self.ceiling;
         self.confirm = 0;
+        self.confirmed = false;
+        self.confirm_due = None;
         self.active = None;
     }
 }
@@ -375,6 +438,115 @@ mod tests {
         assert_eq!(cap_data, 4 + 1448);
         assert_eq!(cap_l3, 1448);
         assert!(is_mpls);
+    }
+
+    #[test]
+    fn next_wakeup_follows_the_active_probe() {
+        let snapshot = Arc::new(MtuSnapshot::new(0, 0, false));
+        let now = Instant::now();
+        let mut prober = MtuProber::new(1280, 1452, snapshot, now);
+        assert_eq!(prober.next_wakeup(), now);
+
+        let frame = prober.poll(now).unwrap();
+        let (token, size) = match parse(&frame).unwrap() {
+            ControlFrame::Probe { token, size } => (token, size),
+            _ => panic!("expected probe"),
+        };
+        assert!(prober.next_wakeup() > now);
+
+        prober.on_ack(token, size, now);
+        assert!(prober.next_wakeup() <= now);
+    }
+
+    fn confirmed_prober() -> (MtuProber, Arc<MtuSnapshot>, Instant) {
+        let snapshot = Arc::new(MtuSnapshot::new(0, 0, false));
+        let mut prober = MtuProber::new(1280, 1452, snapshot.clone(), Instant::now());
+        let mut now = Instant::now();
+        for _ in 0..64 {
+            if let Some(frame) = prober.poll(now) {
+                let (token, size) = match parse(&frame).unwrap() {
+                    ControlFrame::Probe { token, size } => (token, size),
+                    _ => panic!("expected probe"),
+                };
+                prober.on_ack(token, size, now);
+            } else if snapshot.state() == MtuState::Confirmed {
+                break;
+            }
+            now += Duration::from_millis(10);
+        }
+        assert_eq!(snapshot.state(), MtuState::Confirmed);
+        (prober, snapshot, now)
+    }
+
+    #[test]
+    fn confirmation_runs_after_data_and_waits_for_the_interval() {
+        let (mut prober, snapshot, now) = confirmed_prober();
+        assert_eq!(snapshot.limit(), Some(1452));
+        assert!(prober.next_wakeup() >= now + PMTU_INTERVAL - Duration::from_millis(20));
+
+        assert!(prober.on_data(now));
+        assert_eq!(prober.next_wakeup(), now + PMTU_CONFIRM_INTERVAL);
+        assert!(!prober.on_data(now));
+    }
+
+    #[test]
+    fn confirmation_success_keeps_the_limit_and_rearms_on_data() {
+        let (mut prober, snapshot, now) = confirmed_prober();
+        let full_due = prober.next_wakeup();
+        assert!(full_due >= now + PMTU_INTERVAL - Duration::from_millis(20));
+        assert!(prober.on_data(now));
+        let due = prober.next_wakeup();
+        assert_eq!(due, now + PMTU_CONFIRM_INTERVAL);
+        let frame = prober.poll(due).unwrap();
+        let (token, size) = match parse(&frame).unwrap() {
+            ControlFrame::Probe { token, size } => (token, size),
+            _ => panic!("expected probe"),
+        };
+        assert_eq!(size, 1452);
+
+        prober.on_ack(token, size, due);
+        assert_eq!(snapshot.limit(), Some(1452));
+        assert_eq!(snapshot.state(), MtuState::Confirmed);
+        assert_eq!(prober.next_wakeup(), full_due);
+
+        assert!(prober.on_data(due));
+        assert_eq!(prober.next_wakeup(), due + PMTU_CONFIRM_INTERVAL);
+    }
+
+    #[test]
+    fn confirmation_failure_drops_to_floor_and_researches() {
+        let (mut prober, snapshot, now) = confirmed_prober();
+        assert!(prober.on_data(now));
+        let due = prober.next_wakeup();
+        assert!(prober.poll(due - Duration::from_millis(1)).is_none());
+
+        let frame = prober.poll(due).unwrap();
+        let (_, size) = match parse(&frame).unwrap() {
+            ControlFrame::Probe { token, size } => (token, size),
+            _ => panic!("expected probe"),
+        };
+        assert_eq!(size, 1452);
+
+        let mut timeout = due;
+        for _ in 0..2 {
+            timeout += PROBE_TIMEOUT + Duration::from_millis(1);
+            let frame = prober.poll(timeout).unwrap();
+            let (_, size) = match parse(&frame).unwrap() {
+                ControlFrame::Probe { token, size } => (token, size),
+                _ => panic!("expected probe"),
+            };
+            assert_eq!(size, 1452);
+        }
+
+        timeout += PROBE_TIMEOUT + Duration::from_millis(1);
+        let frame = prober.poll(timeout).unwrap();
+        let (_, size) = match parse(&frame).unwrap() {
+            ControlFrame::Probe { token, size } => (token, size),
+            _ => panic!("expected probe"),
+        };
+        assert!(size < 1452);
+        assert_eq!(snapshot.limit(), Some(1280));
+        assert_eq!(snapshot.state(), MtuState::Searching);
     }
 
     #[test]

@@ -1,6 +1,3 @@
-use anyhow::Result;
-use tun_rs::AsyncDevice;
-
 const IPV4_PROTO: u16 = 0x0800;
 const IPV6_PROTO: u16 = 0x86dd;
 const IPV4_HDR_LEN: usize = 20;
@@ -8,36 +5,29 @@ const IPV6_HDR_LEN: usize = 40;
 const ICMP_HDR_LEN: usize = 8;
 const IPV6_MIN_MTU: usize = 1280;
 
-pub(crate) async fn send_too_big(
-    device: &AsyncDevice,
-    packet: &[u8],
-    l3_mtu: u16,
-    pi: bool,
-) -> Result<bool> {
+pub(crate) fn build_too_big(packet: &[u8], l3_mtu: u16, pi: bool) -> Option<Vec<u8>> {
     if l3_mtu == 0 {
-        return Ok(false);
+        return None;
     }
     let (proto, l3) = if pi {
         if packet.len() < 4 {
-            return Ok(false);
+            return None;
         }
         (u16::from_be_bytes([packet[2], packet[3]]), &packet[4..])
     } else {
         let proto = match packet.first().map(|byte| byte >> 4) {
             Some(4) => IPV4_PROTO,
             Some(6) => IPV6_PROTO,
-            _ => return Ok(false),
+            _ => return None,
         };
         (proto, packet)
     };
 
-    let Some(icmp) = (match proto {
+    let icmp = match proto {
         IPV4_PROTO => build_ipv4(l3, l3_mtu),
         IPV6_PROTO => build_ipv6(l3, l3_mtu),
         _ => None,
-    }) else {
-        return Ok(false);
-    };
+    }?;
 
     let mut out = Vec::with_capacity(icmp.len() + if pi { 4 } else { 0 });
     if pi {
@@ -45,8 +35,7 @@ pub(crate) async fn send_too_big(
         out.extend_from_slice(&proto.to_be_bytes());
     }
     out.extend_from_slice(&icmp);
-    device.send(&out).await?;
-    Ok(true)
+    Some(out)
 }
 
 fn build_ipv4(packet: &[u8], mtu: u16) -> Option<Vec<u8>> {

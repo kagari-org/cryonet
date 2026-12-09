@@ -19,7 +19,7 @@ use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 use crate::{
     errors::CryonetError,
     fullmesh::{
-        control::{self, ControlFrame, MtuProber, MtuSnapshot, MtuView, PMTU_FLOOR, PROBE_TICK},
+        control::{self, ControlFrame, MtuProber, MtuSnapshot, MtuView},
         icmp,
         path::{PathReceiver, PathSender},
     },
@@ -40,6 +40,7 @@ pub(crate) struct TunManager {
     enable_packet_information: bool,
     enable_mpls: bool,
     mpls_headroom: u16,
+    pmtu_floor: u16,
     ipv6: Option<Ipv6Addr>,
     ipv6_subnet: u8,
     keepalive_interval: Duration,
@@ -98,11 +99,13 @@ fn validate_interface_prefix(prefix: &str) -> Result<()> {
 }
 
 impl TunManager {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         interface_prefix: String,
         enable_packet_information: bool,
         enable_mpls: bool,
         mpls_headroom: u16,
+        pmtu_floor: u16,
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
         mtu: Option<u16>,
@@ -112,6 +115,7 @@ impl TunManager {
             enable_packet_information,
             enable_mpls,
             mpls_headroom,
+            pmtu_floor,
             ipv6,
             ipv6_subnet,
             Duration::from_secs(3),
@@ -125,6 +129,7 @@ impl TunManager {
         enable_packet_information: bool,
         enable_mpls: bool,
         mpls_headroom: u16,
+        pmtu_floor: u16,
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
         keepalive_interval: Duration,
@@ -136,6 +141,7 @@ impl TunManager {
             enable_packet_information,
             enable_mpls,
             mpls_headroom,
+            pmtu_floor,
             ipv6,
             ipv6_subnet,
             keepalive_interval,
@@ -239,7 +245,12 @@ impl TunManager {
         };
         let prober = snapshot.as_ref().map(|snapshot| {
             let ceiling = device_mtu.saturating_add(pi);
-            let floor = PMTU_FLOOR.min(device_mtu).saturating_add(pi);
+            let headroom = if self.enable_mpls {
+                self.mpls_headroom
+            } else {
+                0
+            };
+            let floor = self.pmtu_floor.saturating_add(pi).saturating_add(headroom);
             MtuProber::new(floor, ceiling, snapshot.clone(), Instant::now())
         });
 
@@ -343,9 +354,14 @@ async fn send_loop(
     let mut buf = vec![0u8; mtu + pi];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
     let keepalive = control::keepalive();
-    let mut mtu_ticker = delayed_interval(PROBE_TICK);
     let has_control = control_rx.is_some();
     let has_prober = prober.is_some();
+    let mtu_deadline = prober.as_ref().map_or_else(
+        || tokio::time::Instant::now() + Duration::from_secs(3600),
+        |prober| tokio::time::Instant::from_std(prober.next_wakeup()),
+    );
+    let mtu_sleep = tokio::time::sleep_until(mtu_deadline);
+    tokio::pin!(mtu_sleep);
     let mut last_icmp = None;
     loop {
         select! {
@@ -355,12 +371,12 @@ async fn send_loop(
                     error!("Failed to send keepalive to node {node_id:X}: {err}");
                 }
             }
-            _ = mtu_ticker.tick(), if has_prober => {
-                if let Some(prober) = prober.as_mut()
-                    && let Some(frame) = prober.poll(Instant::now())
-                    && let Err(err) = sender.send(frame).await
-                {
-                    debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+            _ = &mut mtu_sleep, if has_prober => {
+                if let Some(prober) = prober.as_mut() {
+                    drive_prober(node_id, &mut sender, prober).await;
+                    mtu_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
             }
             frame = next_control(&mut control_rx), if has_control => {
@@ -373,6 +389,10 @@ async fn send_loop(
                     Some(ControlFrame::Ack { token, size }) => {
                         if let Some(prober) = prober.as_mut() {
                             prober.on_ack(token, size, Instant::now());
+                            drive_prober(node_id, &mut sender, prober).await;
+                            mtu_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                         }
                     }
                     Some(ControlFrame::Keepalive) | Some(ControlFrame::Unknown) => {}
@@ -395,9 +415,24 @@ async fn send_loop(
                     if is_mpls {
                         debug!("Dropping oversized MPLS packet for node {node_id:X}");
                     } else {
-                        maybe_icmp(&device, &bytes, cap_l3, packet_information, &mut last_icmp).await;
+                        maybe_icmp(
+                            &device,
+                            &bytes,
+                            cap_l3,
+                            packet_information,
+                            false,
+                            &mut last_icmp,
+                        )
+                        .await;
                     }
                     continue;
+                }
+                if let Some(prober) = prober.as_mut()
+                    && prober.on_data(Instant::now())
+                {
+                    mtu_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
                 if let Err(err) = sender.send(bytes).await {
                     error!("Failed to send to node {node_id:X}: {err}");
@@ -480,9 +515,14 @@ async fn send_loop_batch(
     let mut sizes = vec![0usize; IDEAL_BATCH_SIZE];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
     let keepalive = control::keepalive();
-    let mut mtu_ticker = delayed_interval(PROBE_TICK);
     let has_control = control_rx.is_some();
     let has_prober = prober.is_some();
+    let mtu_deadline = prober.as_ref().map_or_else(
+        || tokio::time::Instant::now() + Duration::from_secs(3600),
+        |prober| tokio::time::Instant::from_std(prober.next_wakeup()),
+    );
+    let mtu_sleep = tokio::time::sleep_until(mtu_deadline);
+    tokio::pin!(mtu_sleep);
     let mut last_icmp = None;
     loop {
         select! {
@@ -492,12 +532,12 @@ async fn send_loop_batch(
                     error!("Failed to send keepalive to node {node_id:X}: {err}");
                 }
             }
-            _ = mtu_ticker.tick(), if has_prober => {
-                if let Some(prober) = prober.as_mut()
-                    && let Some(frame) = prober.poll(Instant::now())
-                    && let Err(err) = sender.send(frame).await
-                {
-                    debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+            _ = &mut mtu_sleep, if has_prober => {
+                if let Some(prober) = prober.as_mut() {
+                    drive_prober(node_id, &mut sender, prober).await;
+                    mtu_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
             }
             frame = next_control(&mut control_rx), if has_control => {
@@ -510,6 +550,10 @@ async fn send_loop_batch(
                     Some(ControlFrame::Ack { token, size }) => {
                         if let Some(prober) = prober.as_mut() {
                             prober.on_ack(token, size, Instant::now());
+                            drive_prober(node_id, &mut sender, prober).await;
+                            mtu_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                         }
                     }
                     Some(ControlFrame::Keepalive) | Some(ControlFrame::Unknown) => {}
@@ -540,7 +584,7 @@ async fn send_loop_batch(
                         if is_mpls {
                             debug!("Dropping oversized MPLS packet for node {node_id:X}");
                         } else {
-                            maybe_icmp(&device, &packet, cap_l3, false, &mut last_icmp).await;
+                            maybe_icmp(&device, &packet, cap_l3, false, true, &mut last_icmp).await;
                         }
                         continue;
                     }
@@ -548,6 +592,13 @@ async fn send_loop_batch(
                 }
                 if packets.is_empty() {
                     continue;
+                }
+                if let Some(prober) = prober.as_mut()
+                    && prober.on_data(Instant::now())
+                {
+                    mtu_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
                 if let Err(err) = sender.send_batch(&packets).await {
                     error!("Failed to send batch to node {node_id:X}: {err}");
@@ -615,6 +666,15 @@ async fn recv_loop_batch(
     }
 }
 
+async fn drive_prober(node_id: NodeId, sender: &mut PathSender, prober: &mut MtuProber) {
+    let now = Instant::now();
+    if let Some(frame) = prober.poll(now)
+        && let Err(err) = sender.send(frame).await
+    {
+        debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+    }
+}
+
 async fn next_control(rx: &mut Option<mpsc::Receiver<ControlFrame>>) -> Option<ControlFrame> {
     match rx {
         Some(rx) => rx.recv().await,
@@ -627,6 +687,7 @@ async fn maybe_icmp(
     packet: &[u8],
     mtu: u16,
     pi: bool,
+    batch: bool,
     last_icmp: &mut Option<Instant>,
 ) {
     let now = Instant::now();
@@ -634,9 +695,30 @@ async fn maybe_icmp(
         return;
     }
     *last_icmp = Some(now);
-    if let Err(err) = icmp::send_too_big(device, packet, mtu, pi).await {
+    let Some(packet) = icmp::build_too_big(packet, mtu, pi) else {
+        return;
+    };
+    if let Err(err) = write_tun(device, &packet, batch).await {
         error!("Failed to send ICMP packet-too-big: {err}");
     }
+}
+
+async fn write_tun(device: &AsyncDevice, packet: &[u8], batch: bool) -> Result<()> {
+    if batch {
+        #[cfg(target_os = "linux")]
+        {
+            let mut gro = GROTable::default();
+            let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
+            buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(packet);
+            let mut bufs = vec![buf];
+            device
+                .send_multiple(&mut gro, &mut bufs, VIRTIO_NET_HDR_LEN)
+                .await?;
+            return Ok(());
+        }
+    }
+    device.send(packet).await?;
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

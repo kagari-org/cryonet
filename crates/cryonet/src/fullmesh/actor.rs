@@ -512,6 +512,12 @@ impl FullMesh {
     }
 
     async fn cleanup_peer(&mut self, peer: NodeId) {
+        {
+            let mut dm = self.dm.lock().await;
+            if let Err(err) = dm.disconnected(peer).await {
+                warn!("failed to detach peer {peer:X}: {err:?}");
+            }
+        }
         let keys = self
             .probes
             .keys()
