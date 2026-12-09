@@ -2,12 +2,15 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv6Addr},
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use tokio::{select, sync::watch};
+use tokio::{
+    select,
+    sync::{mpsc, watch},
+};
 use tracing::{debug, error, warn};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 #[cfg(target_os = "linux")]
@@ -15,7 +18,11 @@ use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use crate::{
     errors::CryonetError,
-    fullmesh::path::{PathReceiver, PathSender},
+    fullmesh::{
+        control::{self, ControlFrame, MtuProber, MtuSnapshot, MtuView, PMTU_FLOOR, PROBE_TICK},
+        icmp,
+        path::{PathReceiver, PathSender},
+    },
     mesh::packet::NodeId,
     utils::{delayed_interval, enable_mpls_input, jitter},
 };
@@ -32,6 +39,7 @@ pub(crate) struct TunManager {
     interface_prefix: String,
     enable_packet_information: bool,
     enable_mpls: bool,
+    mpls_headroom: u16,
     ipv6: Option<Ipv6Addr>,
     ipv6_subnet: u8,
     keepalive_interval: Duration,
@@ -40,6 +48,7 @@ pub(crate) struct TunManager {
 
     devices: HashMap<NodeId, Weak<AsyncDevice>>,
     tasks: HashMap<NodeId, watch::Sender<bool>>,
+    mtus: HashMap<NodeId, Arc<MtuSnapshot>>,
 }
 
 /// Encodes a node ID as Crockford base32, most significant digit first and
@@ -93,6 +102,7 @@ impl TunManager {
         interface_prefix: String,
         enable_packet_information: bool,
         enable_mpls: bool,
+        mpls_headroom: u16,
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
         mtu: Option<u16>,
@@ -101,6 +111,7 @@ impl TunManager {
             interface_prefix,
             enable_packet_information,
             enable_mpls,
+            mpls_headroom,
             ipv6,
             ipv6_subnet,
             Duration::from_secs(3),
@@ -108,10 +119,12 @@ impl TunManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_parameters(
         interface_prefix: String,
         enable_packet_information: bool,
         enable_mpls: bool,
+        mpls_headroom: u16,
         ipv6: Option<Ipv6Addr>,
         ipv6_subnet: u8,
         keepalive_interval: Duration,
@@ -122,6 +135,7 @@ impl TunManager {
             interface_prefix,
             enable_packet_information,
             enable_mpls,
+            mpls_headroom,
             ipv6,
             ipv6_subnet,
             keepalive_interval,
@@ -129,6 +143,7 @@ impl TunManager {
             batch: cfg!(target_os = "linux") && !enable_packet_information,
             devices: HashMap::new(),
             tasks: HashMap::new(),
+            mtus: HashMap::new(),
         })
     }
 
@@ -190,6 +205,7 @@ impl TunManager {
         node_id: NodeId,
         sender: PathSender,
         receiver: PathReceiver,
+        pmtu: bool,
     ) -> Result<()> {
         if let Some(stop) = self.tasks.remove(&node_id) {
             let _ = stop.send(true);
@@ -200,6 +216,33 @@ impl TunManager {
         }
         let dev_send = self.create_device(node_id, mtu)?;
         let dev_recv = dev_send.clone();
+        let device_mtu = dev_send.mtu()?;
+        let pi = if self.enable_packet_information {
+            TUN_PI_LEN
+        } else {
+            0
+        };
+
+        self.mtus.remove(&node_id);
+        let snapshot = if pmtu {
+            let snapshot = Arc::new(MtuSnapshot::new(pi, self.mpls_headroom, self.enable_mpls));
+            self.mtus.insert(node_id, snapshot.clone());
+            Some(snapshot)
+        } else {
+            None
+        };
+        let (control_tx, control_rx) = if pmtu {
+            let (tx, rx) = mpsc::channel(16);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let prober = snapshot.as_ref().map(|snapshot| {
+            let ceiling = device_mtu.saturating_add(pi);
+            let floor = PMTU_FLOOR.min(device_mtu).saturating_add(pi);
+            MtuProber::new(floor, ceiling, snapshot.clone(), Instant::now())
+        });
+
         let stop_tx = watch::channel(false).0;
         if self.batch {
             #[cfg(target_os = "linux")]
@@ -209,12 +252,16 @@ impl TunManager {
                     self.keepalive_interval,
                     sender,
                     dev_send,
+                    snapshot.clone(),
+                    control_rx,
+                    prober,
                     stop_tx.subscribe(),
                 ));
                 tokio::spawn(recv_loop_batch(
                     node_id,
                     receiver,
                     dev_recv,
+                    control_tx,
                     stop_tx.subscribe(),
                 ));
             }
@@ -225,6 +272,9 @@ impl TunManager {
                 sender,
                 dev_send,
                 self.enable_packet_information,
+                snapshot,
+                control_rx,
+                prober,
                 stop_tx.subscribe(),
             ));
             tokio::spawn(recv_loop(
@@ -232,6 +282,7 @@ impl TunManager {
                 receiver,
                 dev_recv,
                 self.enable_packet_information,
+                control_tx,
                 stop_tx.subscribe(),
             ));
         }
@@ -243,6 +294,7 @@ impl TunManager {
         if let Some(stop_tx) = self.tasks.remove(&node_id) {
             let _ = stop_tx.send(true);
         }
+        self.mtus.remove(&node_id);
         Ok(())
     }
 
@@ -264,14 +316,22 @@ impl TunManager {
             .and_then(|device| device.upgrade())
             .and_then(|device| device.name().ok())
     }
+
+    pub(crate) fn mtu_view(&self, node_id: NodeId) -> Option<MtuView> {
+        self.mtus.get(&node_id).map(|snapshot| snapshot.view())
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_loop(
     node_id: NodeId,
     keepalive_interval: Duration,
     mut sender: PathSender,
     device: Arc<AsyncDevice>,
     packet_information: bool,
+    snapshot: Option<Arc<MtuSnapshot>>,
+    mut control_rx: Option<mpsc::Receiver<ControlFrame>>,
+    mut prober: Option<MtuProber>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mtu = device.mtu().unwrap_or(1500) as usize;
@@ -282,15 +342,41 @@ async fn send_loop(
     };
     let mut buf = vec![0u8; mtu + pi];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
-    // We use a single byte as keepalive packet, which is guaranteed to be smaller than any valid packet.
-    let keepalive = Bytes::from_static(&[0u8; 1]);
+    let keepalive = control::keepalive();
+    let mut mtu_ticker = delayed_interval(PROBE_TICK);
+    let has_control = control_rx.is_some();
+    let has_prober = prober.is_some();
+    let mut last_icmp = None;
     loop {
         select! {
             _ = stop.changed() => break,
-            // Moving the keepalive logic to otherside is too annoying, so just send keepalive from here.
             _ = keepalive_ticker.tick() => {
                 if let Err(err) = sender.send(keepalive.clone()).await {
                     error!("Failed to send keepalive to node {node_id:X}: {err}");
+                }
+            }
+            _ = mtu_ticker.tick(), if has_prober => {
+                if let Some(prober) = prober.as_mut()
+                    && let Some(frame) = prober.poll(Instant::now())
+                    && let Err(err) = sender.send(frame).await
+                {
+                    debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+                }
+            }
+            frame = next_control(&mut control_rx), if has_control => {
+                match frame {
+                    Some(ControlFrame::Probe { token, size }) => {
+                        if let Err(err) = sender.send(control::encode_ack(token, size)).await {
+                            debug!("Failed to send MTU ack to node {node_id:X}: {err}");
+                        }
+                    }
+                    Some(ControlFrame::Ack { token, size }) => {
+                        if let Some(prober) = prober.as_mut() {
+                            prober.on_ack(token, size, Instant::now());
+                        }
+                    }
+                    Some(ControlFrame::Keepalive) | Some(ControlFrame::Unknown) => {}
+                    None => break,
                 }
             }
             res = device.recv(&mut buf) => {
@@ -302,6 +388,17 @@ async fn send_loop(
                     }
                 };
                 let bytes = Bytes::copy_from_slice(&buf[..size]);
+                if let Some(snapshot) = &snapshot
+                    && let Some((cap_data, cap_l3, is_mpls)) = snapshot.cap_for(&bytes)
+                    && bytes.len() > cap_data
+                {
+                    if is_mpls {
+                        debug!("Dropping oversized MPLS packet for node {node_id:X}");
+                    } else {
+                        maybe_icmp(&device, &bytes, cap_l3, packet_information, &mut last_icmp).await;
+                    }
+                    continue;
+                }
                 if let Err(err) = sender.send(bytes).await {
                     error!("Failed to send to node {node_id:X}: {err}");
                 }
@@ -315,6 +412,7 @@ async fn recv_loop(
     mut receiver: PathReceiver,
     device: Arc<AsyncDevice>,
     packet_information: bool,
+    control_tx: Option<mpsc::Sender<ControlFrame>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mtu = device.mtu().unwrap_or(1500) as usize;
@@ -341,9 +439,15 @@ async fn recv_loop(
                     warn!("Received empty packet from node {node_id:X}");
                     continue;
                 }
-                if packet.len() == 1 {
-                    // Keepalive packet, ignore
-                    debug!("Received keepalive packet from node {node_id:X}");
+                if let Some(frame) = control::parse(&packet) {
+                    match frame {
+                        ControlFrame::Keepalive | ControlFrame::Unknown => {}
+                        ControlFrame::Probe { .. } | ControlFrame::Ack { .. } => {
+                            if let Some(tx) = &control_tx {
+                                let _ = tx.try_send(frame);
+                            }
+                        }
+                    }
                     continue;
                 }
                 if packet.len() > mtu + pi {
@@ -358,12 +462,16 @@ async fn recv_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "linux")]
 async fn send_loop_batch(
     node_id: NodeId,
     keepalive_interval: Duration,
     mut sender: PathSender,
     device: Arc<AsyncDevice>,
+    snapshot: Option<Arc<MtuSnapshot>>,
+    mut control_rx: Option<mpsc::Receiver<ControlFrame>>,
+    mut prober: Option<MtuProber>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut original = vec![0u8; VIRTIO_NET_HDR_LEN + 65535];
@@ -371,13 +479,41 @@ async fn send_loop_batch(
     let mut bufs = vec![vec![0u8; mtu.max(2048)]; IDEAL_BATCH_SIZE];
     let mut sizes = vec![0usize; IDEAL_BATCH_SIZE];
     let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
-    let keepalive = Bytes::from_static(&[0u8; 1]);
+    let keepalive = control::keepalive();
+    let mut mtu_ticker = delayed_interval(PROBE_TICK);
+    let has_control = control_rx.is_some();
+    let has_prober = prober.is_some();
+    let mut last_icmp = None;
     loop {
         select! {
             _ = stop.changed() => break,
             _ = keepalive_ticker.tick() => {
                 if let Err(err) = sender.send(keepalive.clone()).await {
                     error!("Failed to send keepalive to node {node_id:X}: {err}");
+                }
+            }
+            _ = mtu_ticker.tick(), if has_prober => {
+                if let Some(prober) = prober.as_mut()
+                    && let Some(frame) = prober.poll(Instant::now())
+                    && let Err(err) = sender.send(frame).await
+                {
+                    debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+                }
+            }
+            frame = next_control(&mut control_rx), if has_control => {
+                match frame {
+                    Some(ControlFrame::Probe { token, size }) => {
+                        if let Err(err) = sender.send(control::encode_ack(token, size)).await {
+                            debug!("Failed to send MTU ack to node {node_id:X}: {err}");
+                        }
+                    }
+                    Some(ControlFrame::Ack { token, size }) => {
+                        if let Some(prober) = prober.as_mut() {
+                            prober.on_ack(token, size, Instant::now());
+                        }
+                    }
+                    Some(ControlFrame::Keepalive) | Some(ControlFrame::Unknown) => {}
+                    None => break,
                 }
             }
             res = device.recv_multiple(&mut original, &mut bufs, &mut sizes, 0) => {
@@ -396,7 +532,19 @@ async fn send_loop_batch(
                     if *size == 0 {
                         continue;
                     }
-                    packets.push(Bytes::copy_from_slice(&bufs[index][..*size]));
+                    let packet = Bytes::copy_from_slice(&bufs[index][..*size]);
+                    if let Some(snapshot) = &snapshot
+                        && let Some((cap_data, cap_l3, is_mpls)) = snapshot.cap_for(&packet)
+                        && packet.len() > cap_data
+                    {
+                        if is_mpls {
+                            debug!("Dropping oversized MPLS packet for node {node_id:X}");
+                        } else {
+                            maybe_icmp(&device, &packet, cap_l3, false, &mut last_icmp).await;
+                        }
+                        continue;
+                    }
+                    packets.push(packet);
                 }
                 if packets.is_empty() {
                     continue;
@@ -414,6 +562,7 @@ async fn recv_loop_batch(
     node_id: NodeId,
     mut receiver: PathReceiver,
     device: Arc<AsyncDevice>,
+    control_tx: Option<mpsc::Sender<ControlFrame>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut gro = GROTable::default();
@@ -432,15 +581,26 @@ async fn recv_loop_batch(
                         continue;
                     }
                 };
-                let mut bufs = packets
-                    .into_iter()
-                    .filter(|packet| packet.len() > 1 && packet.len() <= mtu)
-                    .map(|packet| {
-                        let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
-                        buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(&packet);
-                        buf
-                    })
-                    .collect::<Vec<_>>();
+                let mut bufs = Vec::with_capacity(packets.len());
+                for packet in packets {
+                    if let Some(frame) = control::parse(&packet) {
+                        match frame {
+                            ControlFrame::Keepalive | ControlFrame::Unknown => {}
+                            ControlFrame::Probe { .. } | ControlFrame::Ack { .. } => {
+                                if let Some(tx) = &control_tx {
+                                    let _ = tx.try_send(frame);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if packet.is_empty() || packet.len() > mtu {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
+                    buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(&packet);
+                    bufs.push(buf);
+                }
                 if bufs.is_empty() {
                     continue;
                 }
@@ -452,6 +612,30 @@ async fn recv_loop_batch(
                 }
             }
         }
+    }
+}
+
+async fn next_control(rx: &mut Option<mpsc::Receiver<ControlFrame>>) -> Option<ControlFrame> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn maybe_icmp(
+    device: &AsyncDevice,
+    packet: &[u8],
+    mtu: u16,
+    pi: bool,
+    last_icmp: &mut Option<Instant>,
+) {
+    let now = Instant::now();
+    if (*last_icmp).is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+        return;
+    }
+    *last_icmp = Some(now);
+    if let Err(err) = icmp::send_too_big(device, packet, mtu, pi).await {
+        error!("Failed to send ICMP packet-too-big: {err}");
     }
 }
 #[cfg(test)]

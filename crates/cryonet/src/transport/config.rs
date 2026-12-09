@@ -43,6 +43,7 @@ pub struct TransportConfig {
     pub batch_size: usize,
     pub socket_buffer_bytes: usize,
     pub gather_timeout: Duration,
+    pub pmtu: bool,
 }
 
 impl Default for TransportConfig {
@@ -54,6 +55,7 @@ impl Default for TransportConfig {
             batch_size: 64,
             socket_buffer_bytes: 4 * 1024 * 1024,
             gather_timeout: Duration::from_secs(3),
+            pmtu: true,
         }
     }
 }

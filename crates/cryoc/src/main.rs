@@ -331,6 +331,13 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
             .iter()
             .map(|peer| {
                 let rekey = format_ms(peer.last_rekey_ms);
+                let mtu = match (peer.path_mtu, peer.mpls_mtu) {
+                    (Some(path), Some(mpls)) if path != mpls => {
+                        format!("{path}/mpls:{mpls} {}", peer.mtu_state)
+                    }
+                    (Some(path), _) => format!("{path} {}", peer.mtu_state),
+                    _ => format!("- {}", peer.mtu_state),
+                };
                 vec![
                     node_label(names, peer.node),
                     peer.interface.as_deref().unwrap_or("-").to_owned(),
@@ -342,6 +349,7 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
                     .to_owned(),
                     peer.conn_gen.to_string(),
                     format_state(peer.state).to_owned(),
+                    mtu,
                     format_bytes(peer.sent),
                     format_bytes(peer.received),
                     format_ms(peer.last_recv_ms),
@@ -359,6 +367,7 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
                 "ROLE",
                 "GEN",
                 "STATE",
+                "MTU",
                 "TX",
                 "RX",
                 "LAST RX",
@@ -462,6 +471,14 @@ fn print_info(info: DaemonInfo) {
         if info.packet_information { "on" } else { "off" },
     );
     kv("MPLS", if info.mpls { "on" } else { "off" });
+    kv(
+        "PMTU",
+        if info.pmtu {
+            format!("on (headroom {})", info.mpls_headroom)
+        } else {
+            "off".to_owned()
+        },
+    );
     kv("CONTROL", info.ctl_path);
     kv("LOCAL IPS", join_or_dash(&info.local_ips));
     kv("STUN SERVERS", join_or_dash(&info.stun_servers));

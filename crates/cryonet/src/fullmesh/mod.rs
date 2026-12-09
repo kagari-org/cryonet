@@ -9,6 +9,8 @@ use crate::{
 };
 
 pub(crate) mod actor;
+pub(crate) mod control;
+pub(crate) mod icmp;
 pub(crate) mod path;
 pub(crate) mod peer;
 pub(crate) mod registry;

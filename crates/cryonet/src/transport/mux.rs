@@ -70,6 +70,7 @@ struct Inner {
     routes: RwLock<HashMap<(usize, SocketAddr), Arc<Route>>>,
     probes: Mutex<HashMap<String, String>>,
     probe_txs: Mutex<HashMap<[u8; 12], ProbeTx>>,
+    pmtu_supported: bool,
 }
 
 struct Route {
@@ -93,6 +94,7 @@ impl Transport {
             ips.push(Ipv4Addr::LOCALHOST);
         }
         let mut sockets = Vec::new();
+        let mut pmtu_supported = config.pmtu;
         let mut raw_candidates =
             Vec::<(SocketAddr, CandidateType, Option<SocketAddr>, usize)>::new();
         for ip in ips {
@@ -100,6 +102,9 @@ impl Transport {
                 .await
                 .with_context(|| format!("failed to bind UDP socket on {ip}"))?;
             set_buffers(&socket, config.socket_buffer_bytes);
+            if config.pmtu && !set_pmtu(&socket) {
+                pmtu_supported = false;
+            }
             let socket = Arc::new(socket);
             let local = socket.local_addr()?;
             let socket_idx = sockets.len();
@@ -137,6 +142,7 @@ impl Transport {
             routes: RwLock::new(HashMap::new()),
             probes: Mutex::new(HashMap::new()),
             probe_txs: Mutex::new(HashMap::new()),
+            pmtu_supported,
         });
         let mut tasks = Vec::new();
         for (idx, socket) in inner.sockets.iter().enumerate() {
@@ -167,6 +173,10 @@ impl Transport {
 
     pub fn candidate_id(&self, addr: SocketAddr) -> Option<CandidateId> {
         self.inner.by_addr.get(&addr).copied()
+    }
+
+    pub fn pmtu_supported(&self) -> bool {
+        self.inner.pmtu_supported
     }
 
     pub async fn open_route(&self, local: CandidateId, remote: SocketAddr) -> Result<RouteHandle> {
@@ -535,6 +545,27 @@ fn set_buffers(socket: &UdpSocket, size: usize) {
             std::mem::size_of::<libc::c_int>() as _,
         );
     }
+}
+
+fn set_pmtu(socket: &UdpSocket) -> bool {
+    let fd = socket.as_raw_fd();
+    let value = libc::IP_PMTUDISC_DO;
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            &value as *const _ as *const _,
+            std::mem::size_of::<libc::c_int>() as _,
+        )
+    };
+    if result != 0 {
+        warn!(
+            "failed to enable IP_MTU_DISCOVER on UDP socket: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    result == 0
 }
 
 use std::os::fd::AsRawFd;

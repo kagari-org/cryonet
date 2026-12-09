@@ -38,6 +38,7 @@ pub(crate) struct FullMesh {
     dm: Rc<Mutex<TunManager>>,
     transport: Arc<Transport>,
     encrypt_local: bool,
+    pmtu: bool,
 
     peers: HashMap<NodeId, PeerMachine>,
     desired: HashSet<NodeId>,
@@ -87,6 +88,7 @@ impl FullMesh {
         dm: Rc<Mutex<TunManager>>,
         transport: Arc<Transport>,
         encrypt_local: bool,
+        pmtu: bool,
     ) -> Result<FullMeshHandle> {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (path_tx, path_rx) = mpsc::channel(256);
@@ -133,6 +135,7 @@ impl FullMesh {
             roster_tick: interval(Duration::from_secs(5)),
             config: PeerConfig::default(),
             encrypt_local,
+            pmtu,
             _notifier: notifier.clone(),
         };
         tokio::task::spawn_local(fm.run());
@@ -500,8 +503,9 @@ impl FullMesh {
         };
         let (sender, receiver, traffic) =
             session.attachment(self.id, peer, route, self.encrypt_local);
+        let pmtu = self.pmtu && self.transport.pmtu_supported();
         let mut dm = self.dm.lock().await;
-        dm.connected(peer, sender, receiver)
+        dm.connected(peer, sender, receiver, pmtu)
             .await
             .map_err(|err| format!("{err:#}"))?;
         Ok(traffic)
@@ -529,16 +533,19 @@ impl FullMesh {
     async fn status(&self) -> Result<FullMeshStatus> {
         let now = Instant::now();
         let mut interfaces = HashMap::new();
+        let mut mtus = HashMap::new();
         {
             let dm = self.dm.lock().await;
             for node in self.peers.keys() {
                 interfaces.insert(*node, dm.interface(*node));
+                mtus.insert(*node, dm.mtu_view(*node));
             }
         }
         let mut peers = Vec::with_capacity(self.peers.len());
         let mut pending = Vec::new();
         for (node, machine) in &self.peers {
             let status = machine.status(now, interfaces.get(node).cloned().flatten());
+            let mtu = mtus.get(node).copied().flatten();
             if let Some((retry_in_ms, backoff_ms)) = status.backoff {
                 pending.push(PendingPeer {
                     node: *node,
@@ -555,6 +562,9 @@ impl FullMesh {
                 conn_gen: status.conn_gen,
                 once_connected: status.once_connected,
                 selected_candidate: status.selected_candidate,
+                path_mtu: mtu.and_then(|mtu| mtu.path_mtu).map(u32::from),
+                mpls_mtu: mtu.and_then(|mtu| mtu.mpls_mtu).map(u32::from),
+                mtu_state: mtu.map_or_else(|| "off".to_owned(), |mtu| mtu.state.to_owned()),
                 sent: status.sent,
                 received: status.received,
                 last_recv_ms: status.last_recv_ms,

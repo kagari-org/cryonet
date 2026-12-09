@@ -21,6 +21,7 @@ use cidr::{AnyIpCidr, Ipv6Cidr};
 use clap::Parser;
 use cryonet_uapi::DaemonInfo;
 use tokio::{sync::Mutex, task::LocalSet};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 mod connection;
@@ -74,6 +75,12 @@ struct Args {
     enable_packet_information: bool,
     #[clap(env, long, default_value_t = false)]
     enable_mpls: bool,
+    /// MPLS label/PW headroom reserved from the IP-side MTU.
+    #[clap(env, long, default_value_t = 0)]
+    mpls_headroom: u16,
+    /// Disable path MTU probing and ICMP too-big generation.
+    #[clap(env, long, default_value_t = false)]
+    no_pmtu: bool,
     #[clap(env, long)]
     ipv6_prefix: Option<Ipv6Cidr>,
     #[clap(env, long, default_value_t = 128, value_parser = clap::value_parser!(u8).range(0..=128))]
@@ -116,6 +123,18 @@ async fn main() -> Result<()> {
     if args.enable_mpls && !args.enable_packet_information {
         bail!("--enable-mpls requires --enable-packet-information");
     }
+    let pmtu = !args.no_pmtu;
+    if pmtu && args.mtu.is_some_and(|mtu| mtu > 1500) {
+        bail!("--mtu above 1500 is not supported while PMTU is enabled");
+    }
+    if args.mpls_headroom > 0 && args.mtu.is_some_and(|mtu| mtu <= args.mpls_headroom) {
+        bail!("--mtu must be greater than --mpls-headroom");
+    }
+    if args.enable_mpls && pmtu && args.mpls_headroom == 0 {
+        warn!(
+            "--enable-mpls without --mpls-headroom: full-size IP packets may not fit after label imposition"
+        );
+    }
     let ctl_path = match (
         args.ctl_path,
         var("RUNTIME_DIRECTORY"),
@@ -157,6 +176,8 @@ async fn main() -> Result<()> {
                     ctl_path: ctl_path.display().to_string(),
                     packet_information: args.enable_packet_information,
                     mpls: args.enable_mpls,
+                    pmtu,
+                    mpls_headroom: u32::from(args.mpls_headroom),
                     stun_servers: args.stun_servers.clone(),
                     candidate_filter_prefixes: args
                         .candidate_filter_prefixes
@@ -177,6 +198,7 @@ async fn main() -> Result<()> {
                     args.interface_prefix,
                     args.enable_packet_information,
                     args.enable_mpls,
+                    args.mpls_headroom,
                     ipv6,
                     args.ipv6_subnet,
                     args.mtu,
@@ -189,6 +211,7 @@ async fn main() -> Result<()> {
                             .map(|server| crate::transport::StunServer::parse(server))
                             .collect::<Result<Vec<_>>>()?,
                         candidate_filter_prefixes: args.candidate_filter_prefixes.clone(),
+                        pmtu,
                         ..Default::default()
                     })
                     .await?,
@@ -201,6 +224,7 @@ async fn main() -> Result<()> {
                     dm.clone(),
                     transport,
                     !args.no_encrypt_local,
+                    pmtu,
                 )
                 .await?;
                 let _uapi =
