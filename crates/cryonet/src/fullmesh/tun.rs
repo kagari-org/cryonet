@@ -363,6 +363,7 @@ async fn send_loop(
     let mtu_sleep = tokio::time::sleep_until(mtu_deadline);
     tokio::pin!(mtu_sleep);
     let mut last_icmp = None;
+    let mut last_send_error = None;
     loop {
         select! {
             _ = stop.changed() => break,
@@ -435,7 +436,7 @@ async fn send_loop(
                         .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
                 if let Err(err) = sender.send(bytes).await {
-                    error!("Failed to send to node {node_id:X}: {err}");
+                    report_send_error(&mut last_send_error, node_id, false, &err);
                 }
             }
         }
@@ -524,6 +525,7 @@ async fn send_loop_batch(
     let mtu_sleep = tokio::time::sleep_until(mtu_deadline);
     tokio::pin!(mtu_sleep);
     let mut last_icmp = None;
+    let mut last_send_error = None;
     loop {
         select! {
             _ = stop.changed() => break,
@@ -601,7 +603,7 @@ async fn send_loop_batch(
                         .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
                 if let Err(err) = sender.send_batch(&packets).await {
-                    error!("Failed to send batch to node {node_id:X}: {err}");
+                    report_send_error(&mut last_send_error, node_id, true, &err);
                 }
             }
         }
@@ -679,6 +681,25 @@ async fn next_control(rx: &mut Option<mpsc::Receiver<ControlFrame>>) -> Option<C
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+fn report_send_error(
+    last: &mut Option<Instant>,
+    node_id: NodeId,
+    batch: bool,
+    err: &anyhow::Error,
+) {
+    let now = Instant::now();
+    if last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1)) {
+        if batch {
+            error!("Failed to send batch to node {node_id:X}: {err}");
+        } else {
+            error!("Failed to send to node {node_id:X}: {err}");
+        }
+        *last = Some(now);
+    } else {
+        debug!("Suppressed send error to node {node_id:X}: {err}");
     }
 }
 

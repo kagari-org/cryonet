@@ -9,6 +9,13 @@ CRYOC=${CRYOC:-$ROOT/target/release/cryoc}
 UNDERLAY_MTU=${UNDERLAY_MTU:-1400}
 SHRINK_MTU=${SHRINK_MTU:-}
 PI=${PI:-0}
+PMTU_FLOOR=${PMTU_FLOOR:-}
+MPLS_HEADROOM=${MPLS_HEADROOM:-}
+MPLS_DATA=${MPLS_DATA:-}
+NETEM_DELAY=${NETEM_DELAY:-}
+NETEM_LOSS=${NETEM_LOSS:-}
+NETEM_DELAY_AFTER=${NETEM_DELAY_AFTER:-}
+WAIT=${WAIT:-60}
 OUT=${OUT:-$ROOT/test/results/pmtu-${UNDERLAY_MTU}-$(date +%Y%m%d-%H%M%S)}
 NS1="pm1-$$"
 NS2="pm2-$$"
@@ -43,9 +50,23 @@ ip -n "$NS2" link set "$V2" up mtu "$UNDERLAY_MTU"
 ip -n "$NS1" link set lo up
 ip -n "$NS2" link set lo up
 
+netem_args=()
+[ -n "$NETEM_DELAY" ] && netem_args+=(delay "$NETEM_DELAY")
+[ -n "$NETEM_LOSS" ] && netem_args+=(loss "$NETEM_LOSS")
+if [ ${#netem_args[@]} -gt 0 ]; then
+    ip netns exec "$NS1" tc qdisc add dev "$V1" root netem "${netem_args[@]}"
+    ip netns exec "$NS2" tc qdisc add dev "$V2" root netem "${netem_args[@]}"
+fi
+
 extra=()
 if [ "$PI" = 1 ]; then
     extra+=(--enable-packet-information)
+fi
+if [ -n "$PMTU_FLOOR" ]; then
+    extra+=(--pmtu-floor "$PMTU_FLOOR")
+fi
+if [ -n "$MPLS_HEADROOM" ]; then
+    extra+=(--enable-mpls --mpls-headroom "$MPLS_HEADROOM")
 fi
 
 RUST_LOG=warn ip netns exec "$NS1" "$BIN" \
@@ -58,12 +79,13 @@ RUST_LOG=warn ip netns exec "$NS2" "$BIN" \
 
 expected=$((UNDERLAY_MTU - 48))
 [ "$PI" = 1 ] && expected=$((expected - 4))
+[ -n "$MPLS_HEADROOM" ] && expected=$((expected - MPLS_HEADROOM))
 
-log "underlay=$UNDERLAY_MTU pi=$PI expected path_mtu=$expected"
+log "underlay=$UNDERLAY_MTU pi=$PI mpls_headroom=${MPLS_HEADROOM:-0} delay=${NETEM_DELAY:-none} loss=${NETEM_LOSS:-none} expected path_mtu=$expected"
 
 iface1=
 peers=
-for _ in $(seq 1 120); do
+for _ in $(seq 1 $((WAIT * 2))); do
     peers=$("$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>/dev/null || true)
     iface1=$(ip -n "$NS1" -o link show | sed -n 's/.*: \(p[0-9a-z]*\):.*/\1/p' | head -1)
     if [ -n "$iface1" ] && printf '%s' "$peers" | grep -q "confirmed"; then
@@ -95,6 +117,24 @@ ip -n "$NS1" link set "$iface1" up
 ip -n "$NS2" addr add 10.100.0.2/24 dev "$iface2"
 ip -n "$NS2" link set "$iface2" up
 
+if [ -n "$MPLS_DATA" ]; then
+    ip -n "$NS2" addr add 10.99.0.1/32 dev lo
+    if ! ip -n "$NS2" -f mpls route add 100 dev lo; then
+        log "failed to install MPLS route on node2"
+        exit 1
+    fi
+    if ! ip -n "$NS1" route add 10.99.0.1/32 encap mpls 100 via 10.100.0.2 dev "$iface1"; then
+        log "failed to install MPLS encap route on node1"
+        exit 1
+    fi
+    if ! ip netns exec "$NS1" ping -c 3 -W 2 10.99.0.1 >"$OUT/ping-mpls.txt" 2>&1; then
+        log "MPLS data path ping failed"
+        cat "$OUT/ping-mpls.txt"
+        exit 1
+    fi
+    log "MPLS labeled data path OK"
+fi
+
 ping_ok() {
     ip netns exec "$NS1" ping -c 3 -W 2 -M do -s "$1" 10.100.0.2 >"$OUT/ping-$1.txt" 2>&1
 }
@@ -120,12 +160,17 @@ if [ -n "$SHRINK_MTU" ]; then
         >"$OUT/ping-shrink-before.txt" 2>&1 &
     shrink_ping=$!
     sleep 2
+    if [ -n "$NETEM_DELAY_AFTER" ]; then
+        log "adding post-connect delay $NETEM_DELAY_AFTER"
+        ip netns exec "$NS1" tc qdisc add dev "$V1" root netem delay "$NETEM_DELAY_AFTER"
+        ip netns exec "$NS2" tc qdisc add dev "$V2" root netem delay "$NETEM_DELAY_AFTER"
+    fi
     ip -n "$NS1" link set "$V1" mtu "$SHRINK_MTU"
     ip -n "$NS2" link set "$V2" mtu "$SHRINK_MTU"
 
-    new_expected=$((SHRINK_MTU - 48 - PI * 4))
+    new_expected=$((SHRINK_MTU - 48 - PI * 4 - ${MPLS_HEADROOM:-0}))
     converged=0
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 $((WAIT * 2))); do
         peers=$("$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>/dev/null || true)
         if printf '%s' "$peers" | grep -q "$new_expected" \
             && printf '%s' "$peers" | grep -q "confirmed"; then
