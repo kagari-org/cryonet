@@ -92,8 +92,11 @@ done
 log "initial data path up"
 
 log "changing $NS_B underlay $OLD_IP -> $NEW_IP"
-ip -n "$NS_B" addr add "$NEW_IP/24" dev "$V_B"
+# Deleting the last address that owns the subnet route drops the route with it,
+# so put it back explicitly after the swap.
 ip -n "$NS_B" addr del "$OLD_IP/24" dev "$V_B"
+ip -n "$NS_B" addr add "$NEW_IP/24" dev "$V_B"
+ip -n "$NS_B" route replace 10.90.0.0/24 dev "$V_B" src "$NEW_IP"
 
 if ! wait_connected "$NEW_IP"; then
     log "mesh did not reconnect with $NEW_IP"
