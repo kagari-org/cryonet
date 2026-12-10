@@ -60,7 +60,7 @@ struct Args {
     listen: SocketAddr,
     #[clap(env, long, short, value_delimiter = ',')]
     servers: Vec<String>,
-    #[clap(env, long, alias = "ice-servers", value_delimiter = ',')]
+    #[clap(env, long, value_delimiter = ',')]
     stun_servers: Vec<String>,
     #[clap(env, long, short, value_parser = AnyIpCidr::from_str, value_delimiter = ',')]
     candidate_filter_prefixes: Vec<AnyIpCidr>,
