@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use anyhow::{Result, bail};
 use cidr::AnyIpCidr;
 
@@ -42,7 +40,6 @@ pub struct TransportConfig {
     pub include_loopback: bool,
     pub batch_size: usize,
     pub socket_buffer_bytes: usize,
-    pub gather_timeout: Duration,
     pub pmtu: bool,
 }
 
@@ -54,7 +51,6 @@ impl Default for TransportConfig {
             include_loopback: false,
             batch_size: 64,
             socket_buffer_bytes: 4 * 1024 * 1024,
-            gather_timeout: Duration::from_secs(3),
             pmtu: true,
         }
     }

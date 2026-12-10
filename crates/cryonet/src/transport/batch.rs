@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
 use tokio::{io::Interest, net::UdpSocket};
@@ -186,12 +186,23 @@ fn sockaddr(addr: SocketAddrV4) -> libc::sockaddr_in {
 #[cfg(target_os = "linux")]
 fn sockaddr_to_std(storage: &libc::sockaddr_storage) -> SocketAddr {
     unsafe {
-        if storage.ss_family as i32 == libc::AF_INET {
-            let sa = &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in);
-            let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
-            SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sa.sin_port)))
-        } else {
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        match storage.ss_family as i32 {
+            libc::AF_INET => {
+                let sa = &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
+                SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sa.sin_port)))
+            }
+            libc::AF_INET6 => {
+                let sa = &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
+                let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+                SocketAddr::V6(SocketAddrV6::new(
+                    ip,
+                    u16::from_be(sa.sin6_port),
+                    sa.sin6_flowinfo,
+                    sa.sin6_scope_id,
+                ))
+            }
+            _ => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
         }
     }
 }

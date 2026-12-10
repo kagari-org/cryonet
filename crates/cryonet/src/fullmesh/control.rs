@@ -20,7 +20,7 @@ const KEEPALIVE_FRAME: [u8; HEADER_LEN] =
 
 pub(crate) const PMTU_INTERVAL: Duration = Duration::from_secs(600);
 pub(crate) const PMTU_CONFIRM_INTERVAL: Duration = Duration::from_secs(30);
-pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const PROBE_TRIES: u8 = 2;
 const SEARCH_STEP: u16 = 8;
 

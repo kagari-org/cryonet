@@ -135,4 +135,17 @@ mod tests {
         .unwrap();
         assert_eq!(r.address, "203.0.113.1:6000".parse().unwrap());
     }
+
+    #[test]
+    fn ipv6_candidate_roundtrips() {
+        let c = Candidate::new(
+            0,
+            "[2001:db8::1]:5000".parse().unwrap(),
+            CandidateType::Host,
+            None,
+            0,
+        );
+        let r = RemoteCandidate::from_sdp(&c.to_sdp()).unwrap();
+        assert_eq!(r.address, c.address);
+    }
 }

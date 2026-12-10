@@ -1,8 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    net::SocketAddr,
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
     time::Duration,
 };
 
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use tokio::{
     net::{UdpSocket, lookup_host},
-    sync::{Mutex, RwLock, mpsc},
+    sync::{Mutex, RwLock, mpsc, oneshot},
     task::JoinHandle,
     time::{self, Instant},
 };
@@ -25,9 +25,11 @@ use super::{
 
 const ROUTE_QUEUE: usize = 8;
 const RECV_BUF: usize = 2048;
+const SELECT_GRACE: Duration = Duration::from_secs(1);
 
 pub struct Transport {
     inner: Arc<Inner>,
+    updates: StdMutex<Option<mpsc::UnboundedReceiver<Candidate>>>,
     tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -65,11 +67,14 @@ pub struct ProbeRegistration {
 
 struct Inner {
     sockets: Vec<Arc<UdpSocket>>,
-    candidates: Vec<Candidate>,
-    by_addr: HashMap<SocketAddr, CandidateId>,
+    candidates: StdRwLock<Vec<Candidate>>,
+    by_addr: StdRwLock<HashMap<SocketAddr, CandidateId>>,
+    filter: Vec<cidr::AnyIpCidr>,
+    stun_servers: Vec<StunServer>,
     routes: RwLock<HashMap<(usize, SocketAddr), Arc<Route>>>,
     probes: Mutex<HashMap<String, String>>,
     probe_txs: Mutex<HashMap<[u8; 12], ProbeTx>>,
+    stun_txs: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
     pmtu_supported: bool,
 }
 
@@ -89,16 +94,14 @@ struct ProbeTx {
 
 impl Transport {
     pub async fn gather(config: TransportConfig) -> Result<Self> {
-        let mut ips = iface::local_ipv4(config.include_loopback)?;
-        if config.include_loopback && !ips.contains(&Ipv4Addr::LOCALHOST) {
-            ips.push(Ipv4Addr::LOCALHOST);
-        }
+        let ips = iface::local_ips(config.include_loopback)?;
         let mut sockets = Vec::new();
         let mut pmtu_supported = config.pmtu;
-        let mut raw_candidates =
-            Vec::<(SocketAddr, CandidateType, Option<SocketAddr>, usize)>::new();
+        let mut candidates = Vec::new();
+        let mut by_addr = HashMap::new();
+        let mut seen = HashSet::new();
         for ip in ips {
-            let socket = UdpSocket::bind(SocketAddr::new(ip.into(), 0))
+            let socket = UdpSocket::bind(SocketAddr::new(ip, 0))
                 .await
                 .with_context(|| format!("failed to bind UDP socket on {ip}"))?;
             set_buffers(&socket, config.socket_buffer_bytes);
@@ -108,40 +111,36 @@ impl Transport {
             let socket = Arc::new(socket);
             let local = socket.local_addr()?;
             let socket_idx = sockets.len();
-            raw_candidates.push((local, CandidateType::Host, None, socket_idx));
+            if seen.insert(local)
+                && !config
+                    .candidate_filter_prefixes
+                    .iter()
+                    .any(|prefix| prefix.contains(&local.ip()))
+            {
+                let id = candidates.len();
+                by_addr.insert(local, id);
+                candidates.push(Candidate::new(
+                    id,
+                    local,
+                    CandidateType::Host,
+                    None,
+                    socket_idx,
+                ));
+            }
             sockets.push(socket);
         }
 
-        if !sockets.is_empty() && !config.stun_servers.is_empty() {
-            let _ = time::timeout(
-                config.gather_timeout,
-                gather_srflx(&sockets, &config.stun_servers, &mut raw_candidates),
-            )
-            .await;
-        }
-
-        let mut seen = HashSet::new();
-        raw_candidates.retain(|(address, _, _, _)| seen.insert(*address));
-        raw_candidates.retain(|(address, _, _, _)| {
-            !config
-                .candidate_filter_prefixes
-                .iter()
-                .any(|prefix| prefix.contains(&address.ip()))
-        });
-        let mut candidates = Vec::with_capacity(raw_candidates.len());
-        let mut by_addr = HashMap::new();
-        for (id, (address, typ, related, socket)) in raw_candidates.into_iter().enumerate() {
-            by_addr.insert(address, id);
-            candidates.push(Candidate::new(id, address, typ, related, socket));
-        }
-
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             sockets,
-            candidates,
-            by_addr,
+            candidates: StdRwLock::new(candidates),
+            by_addr: StdRwLock::new(by_addr),
+            filter: config.candidate_filter_prefixes.clone(),
+            stun_servers: config.stun_servers.clone(),
             routes: RwLock::new(HashMap::new()),
             probes: Mutex::new(HashMap::new()),
             probe_txs: Mutex::new(HashMap::new()),
+            stun_txs: Mutex::new(HashMap::new()),
             pmtu_supported,
         });
         let mut tasks = Vec::new();
@@ -153,26 +152,47 @@ impl Transport {
                 read_loop(inner, idx, socket, batch).await;
             }));
         }
+        if !inner.sockets.is_empty() && !inner.stun_servers.is_empty() {
+            let inner = inner.clone();
+            tasks.push(tokio::spawn(async move {
+                gather_srflx_stream(inner, update_tx).await;
+            }));
+        }
         Ok(Self {
             inner,
+            updates: StdMutex::new(Some(update_rx)),
             tasks: std::sync::Mutex::new(tasks),
         })
     }
 
-    pub fn candidates(&self) -> &[Candidate] {
-        &self.inner.candidates
+    pub fn take_candidate_updates(&self) -> Option<mpsc::UnboundedReceiver<Candidate>> {
+        self.updates.lock().unwrap().take()
+    }
+
+    pub fn candidates(&self) -> Vec<Candidate> {
+        self.inner.candidates.read().unwrap().clone()
     }
 
     pub fn candidates_sdp(&self) -> Vec<String> {
         self.inner
             .candidates
+            .read()
+            .unwrap()
             .iter()
             .map(Candidate::to_sdp)
             .collect()
     }
 
     pub fn candidate_id(&self, addr: SocketAddr) -> Option<CandidateId> {
-        self.inner.by_addr.get(&addr).copied()
+        self.inner.by_addr.read().unwrap().get(&addr).copied()
+    }
+
+    pub(crate) fn allows_candidate(&self, addr: SocketAddr) -> bool {
+        !self
+            .inner
+            .filter
+            .iter()
+            .any(|prefix| prefix.contains(&addr.ip()))
     }
 
     pub fn pmtu_supported(&self) -> bool {
@@ -183,7 +203,10 @@ impl Transport {
         let candidate = self
             .inner
             .candidates
+            .read()
+            .unwrap()
             .get(local)
+            .cloned()
             .ok_or_else(|| anyhow!("unknown local candidate {local}"))?;
         let key = (candidate.socket, remote);
         if let Some(route) = self.inner.routes.read().await.get(&key).cloned() {
@@ -278,19 +301,29 @@ impl RouteHandle {
 impl ProbeRegistration {
     pub async fn probe(
         &mut self,
-        pairs: &[ProbePair],
+        mut pairs: Vec<ProbePair>,
+        mut updates: mpsc::Receiver<Vec<ProbePair>>,
         window: Duration,
         interval: Duration,
     ) -> Result<Vec<ProbePair>> {
-        if pairs.is_empty() {
-            return Ok(Vec::new());
-        }
+        pairs.sort_by_key(|pair| std::cmp::Reverse(pair.score));
         let deadline = Instant::now() + window;
         let mut successes = HashMap::<usize, ProbePair>::new();
-        let mut ticker = time::interval(interval);
-        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut wait = interval;
+        let mut next_send = Instant::now();
+        let mut select_at: Option<Instant> = None;
+        let mut updates_open = true;
         loop {
-            self.send_round(pairs, true).await?;
+            let now = Instant::now();
+            if now >= deadline || select_at.is_some_and(|at| now >= at) {
+                break;
+            }
+            if select_at.is_none() && now >= next_send {
+                self.send_round(&pairs, true).await?;
+                next_send = now + wait;
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+            let wake = select_at.unwrap_or(next_send).min(deadline);
             tokio::select! {
                 Some(success) = self.success_rx.recv() => {
                     if let Some(pair) = pairs.get(success.index) {
@@ -298,6 +331,8 @@ impl ProbeRegistration {
                         pair.local_mapped = self
                             .inner
                             .candidates
+                            .read()
+                            .unwrap()
                             .iter()
                             .find(|candidate| candidate.id == pair.local_id)
                             .map(|candidate| {
@@ -308,12 +343,22 @@ impl ProbeRegistration {
                         pair.remote_observed = Some(success.observed);
                         successes.insert(success.index, pair);
                     }
+                    if success.index == 0 {
+                        break;
+                    }
+                    select_at.get_or_insert_with(|| Instant::now() + SELECT_GRACE);
                 }
-                _ = ticker.tick() => {}
-                _ = time::sleep_until(deadline) => break,
-            }
-            if Instant::now() >= deadline {
-                break;
+                new = updates.recv(), if updates_open => {
+                    match new {
+                        Some(new) => merge_pairs(&mut pairs, new),
+                        None => updates_open = false,
+                    }
+                }
+                _ = time::sleep_until(wake) => {
+                    if select_at.is_some() {
+                        break;
+                    }
+                }
             }
         }
         self.clear_transactions().await;
@@ -322,20 +367,26 @@ impl ProbeRegistration {
 
     pub async fn open(
         &self,
-        pairs: &[ProbePair],
+        mut pairs: Vec<ProbePair>,
+        mut updates: mpsc::Receiver<Vec<ProbePair>>,
         window: Duration,
         interval: Duration,
     ) -> Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
         let deadline = Instant::now() + window;
-        let mut ticker = time::interval(interval);
-        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut wait = interval;
+        let mut updates_open = true;
         loop {
-            self.send_round(pairs, false).await?;
+            self.send_round(&pairs, false).await?;
             tokio::select! {
-                _ = ticker.tick() => {}
+                new = updates.recv(), if updates_open => {
+                    match new {
+                        Some(new) => merge_pairs(&mut pairs, new),
+                        None => updates_open = false,
+                    }
+                }
+                _ = time::sleep(wait) => {
+                    wait = (wait * 2).min(Duration::from_secs(1));
+                }
                 _ = time::sleep_until(deadline) => break,
             }
             if Instant::now() >= deadline {
@@ -348,7 +399,13 @@ impl ProbeRegistration {
     async fn send_round(&self, pairs: &[ProbePair], collect: bool) -> Result<()> {
         let mut by_socket: HashMap<usize, Vec<(SocketAddr, Vec<u8>)>> = HashMap::new();
         for (index, pair) in pairs.iter().enumerate() {
-            let Some(candidate) = self.inner.candidates.get(pair.local_id) else {
+            let socket_idx = {
+                let candidates = self.inner.candidates.read().unwrap();
+                candidates
+                    .get(pair.local_id)
+                    .map(|candidate| candidate.socket)
+            };
+            let Some(socket_idx) = socket_idx else {
                 continue;
             };
             let txid = stun::random_txid();
@@ -365,7 +422,7 @@ impl ProbeRegistration {
                 );
             }
             by_socket
-                .entry(candidate.socket)
+                .entry(socket_idx)
                 .or_default()
                 .push((pair.remote_addr, request));
         }
@@ -402,13 +459,43 @@ impl ProbeRegistration {
     }
 }
 
-async fn gather_srflx(
-    sockets: &[Arc<UdpSocket>],
-    servers: &[StunServer],
-    candidates: &mut Vec<(SocketAddr, CandidateType, Option<SocketAddr>, usize)>,
-) {
+fn merge_pairs(pairs: &mut Vec<ProbePair>, new: Vec<ProbePair>) {
+    for pair in new {
+        if !pairs.iter().any(|existing| {
+            existing.local_id == pair.local_id && existing.remote_addr == pair.remote_addr
+        }) {
+            pairs.push(pair);
+        }
+    }
+}
+
+fn insert_candidate(
+    inner: &Arc<Inner>,
+    address: SocketAddr,
+    related: Option<SocketAddr>,
+    socket: usize,
+) -> Option<Candidate> {
+    if inner
+        .filter
+        .iter()
+        .any(|prefix| prefix.contains(&address.ip()))
+    {
+        return None;
+    }
+    let mut by_addr = inner.by_addr.write().unwrap();
+    if by_addr.contains_key(&address) {
+        return None;
+    }
+    let id = inner.candidates.read().unwrap().len();
+    let candidate = Candidate::new(id, address, CandidateType::ServerReflexive, related, socket);
+    inner.candidates.write().unwrap().push(candidate.clone());
+    by_addr.insert(address, id);
+    Some(candidate)
+}
+
+async fn gather_srflx_stream(inner: Arc<Inner>, updates: mpsc::UnboundedSender<Candidate>) {
     let mut tasks = tokio::task::JoinSet::new();
-    for server in servers {
+    for server in &inner.stun_servers {
         let addrs = match lookup_host((server.host.as_str(), server.port)).await {
             Ok(addrs) => addrs.collect::<Vec<_>>(),
             Err(err) => {
@@ -416,31 +503,46 @@ async fn gather_srflx(
                 continue;
             }
         };
-        let Some(server_addr) = addrs.into_iter().find(SocketAddr::is_ipv4) else {
-            warn!("STUN server {} has no IPv4 address", server.host);
-            continue;
-        };
-        for (socket_idx, socket) in sockets.iter().enumerate() {
+        for (socket_idx, socket) in inner.sockets.iter().enumerate() {
             let socket = socket.clone();
+            let addrs = addrs.clone();
+            let inner = inner.clone();
+            let updates = updates.clone();
             tasks.spawn(async move {
-                match stun::discover(&socket, server_addr, Duration::from_secs(1)).await {
-                    Ok(mapped) => {
-                        debug!("STUN server {server_addr} mapped us to {mapped}");
-                        Some((mapped, socket_idx, socket.local_addr().ok()))
-                    }
-                    Err(err) => {
-                        debug!("STUN query to {server_addr} failed: {err:#}");
-                        None
-                    }
+                let ipv6 = socket.local_addr().is_ok_and(|addr| addr.is_ipv6());
+                let Some(server_addr) = addrs.into_iter().find(|addr| addr.is_ipv6() == ipv6)
+                else {
+                    return;
+                };
+                let txid = stun::random_txid();
+                let Ok(request) = stun::binding_request(txid) else {
+                    return;
+                };
+                let (tx, rx) = oneshot::channel();
+                inner.stun_txs.lock().await.insert(txid, tx);
+                if let Err(err) = socket.send_to(&request, server_addr).await {
+                    debug!("failed to send STUN Binding to {server_addr}: {err}");
+                    inner.stun_txs.lock().await.remove(&txid);
+                    return;
+                }
+                let mapped = match time::timeout(Duration::from_secs(2), rx).await {
+                    Ok(Ok(mapped)) => Some(mapped),
+                    _ => None,
+                };
+                inner.stun_txs.lock().await.remove(&txid);
+                let Some(mapped) = mapped else {
+                    debug!("STUN query to {server_addr} failed");
+                    return;
+                };
+                let related = socket.local_addr().ok();
+                if let Some(candidate) = insert_candidate(&inner, mapped, related, socket_idx) {
+                    debug!("STUN server {server_addr} mapped us to {mapped}");
+                    let _ = updates.send(candidate);
                 }
             });
         }
     }
-    while let Some(result) = tasks.join_next().await {
-        if let Ok(Some((mapped, socket_idx, related))) = result {
-            candidates.push((mapped, CandidateType::ServerReflexive, related, socket_idx));
-        }
-    }
+    while tasks.join_next().await.is_some() {}
 }
 
 async fn read_loop(inner: Arc<Inner>, socket_idx: usize, socket: Arc<UdpSocket>, batch: usize) {
@@ -506,21 +608,25 @@ async fn handle_stun(inner: &Arc<Inner>, socket: &Arc<UdpSocket>, from: SocketAd
             }
         }
         stun_codec::MessageClass::SuccessResponse => {
-            let tx = inner.probe_txs.lock().await.remove(&txid);
-            let Some(tx) = tx else {
+            if let Some(tx) = inner.probe_txs.lock().await.remove(&txid) {
+                let Ok((_, mapped)) = stun::parse_probe_response(bytes, &tx.password) else {
+                    return;
+                };
+                let _ = tx
+                    .tx
+                    .send(ProbeSuccess {
+                        index: tx.pair,
+                        mapped,
+                        observed: from,
+                    })
+                    .await;
                 return;
-            };
-            let Ok((_, mapped)) = stun::parse_probe_response(bytes, &tx.password) else {
-                return;
-            };
-            let _ = tx
-                .tx
-                .send(ProbeSuccess {
-                    index: tx.pair,
-                    mapped,
-                    observed: from,
-                })
-                .await;
+            }
+            if let Some((_, mapped)) = stun::parse_binding_response(bytes)
+                && let Some(tx) = inner.stun_txs.lock().await.remove(&txid)
+            {
+                let _ = tx.send(mapped);
+            }
         }
         _ => {}
     }
@@ -549,19 +655,32 @@ fn set_buffers(socket: &UdpSocket, size: usize) {
 
 fn set_pmtu(socket: &UdpSocket) -> bool {
     let fd = socket.as_raw_fd();
-    let value = libc::IP_PMTUDISC_DO;
+    let ipv6 = socket.local_addr().is_ok_and(|addr| addr.is_ipv6());
+    let (level, option, value) = if ipv6 {
+        (
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_PMTUDISC_DO,
+        )
+    } else {
+        (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        )
+    };
     let result = unsafe {
         libc::setsockopt(
             fd,
-            libc::IPPROTO_IP,
-            libc::IP_MTU_DISCOVER,
+            level,
+            option,
             &value as *const _ as *const _,
             std::mem::size_of::<libc::c_int>() as _,
         )
     };
     if result != 0 {
         warn!(
-            "failed to enable IP_MTU_DISCOVER on UDP socket: {}",
+            "failed to enable MTU discovery on UDP socket: {}",
             std::io::Error::last_os_error()
         );
     }

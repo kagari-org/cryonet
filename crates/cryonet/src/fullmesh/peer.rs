@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::transport::{ProbePair, RouteHandle};
 use anyhow::Result;
@@ -31,11 +35,11 @@ pub(crate) struct PeerConfig {
 impl Default for PeerConfig {
     fn default() -> Self {
         Self {
-            handshake_timeout: Duration::from_secs(3),
-            probe_window: Duration::from_millis(500),
+            handshake_timeout: Duration::from_secs(5),
+            probe_window: Duration::from_secs(5),
             probe_interval: Duration::from_millis(100),
-            select_timeout: Duration::from_secs(3),
-            connection_timeout: Duration::from_secs(12),
+            select_timeout: Duration::from_secs(10),
+            connection_timeout: Duration::from_secs(30),
             connect_interval: Duration::from_secs(10),
             rekey_timeout: Duration::from_secs(30),
             backoff_min: Duration::from_secs(1),
@@ -172,6 +176,10 @@ pub(crate) enum PeerAction {
     StopProbe {
         generation: u64,
     },
+    AddCandidates {
+        generation: u64,
+        candidates: Vec<String>,
+    },
     OpenRoute {
         generation: u64,
         local: String,
@@ -212,6 +220,8 @@ pub(crate) struct PeerMachine {
     local_session: u64,
     last_gen: u64,
     local_candidates: Vec<String>,
+    peer_candidates: Vec<String>,
+    pending_candidates: HashMap<u64, Vec<String>>,
     session: Option<Box<Session>>,
     seen_sessions: HashSet<u64>,
     state: PeerState,
@@ -233,6 +243,8 @@ impl PeerMachine {
             local_session,
             last_gen: 0,
             local_candidates,
+            peer_candidates: Vec::new(),
+            pending_candidates: HashMap::new(),
             session: None,
             seen_sessions: HashSet::new(),
             state: PeerState::Idle,
@@ -246,6 +258,17 @@ impl PeerMachine {
 
     pub(crate) fn set_local_candidates(&mut self, candidates: Vec<String>) {
         self.local_candidates = candidates;
+    }
+
+    fn extend_peer_candidates(&mut self, candidates: &[String]) -> Vec<String> {
+        let mut new = Vec::new();
+        for candidate in candidates {
+            if !self.peer_candidates.contains(candidate) {
+                self.peer_candidates.push(candidate.clone());
+                new.push(candidate.clone());
+            }
+        }
+        new
     }
 
     pub(crate) fn is_desired(&self) -> bool {
@@ -360,6 +383,8 @@ impl PeerMachine {
                 ) {
                     return actions;
                 }
+                self.peer_candidates.clear();
+                self.pending_candidates.clear();
                 let session = Session::new(generation);
                 let Ok(public_key) = session.public_key_json() else {
                     self.fail(BackoffReason::Handshake, now, &mut actions);
@@ -500,10 +525,14 @@ impl PeerMachine {
                         phase: ProbePhase::Collecting,
                         deadline: now + self.config.probe_window + self.config.select_timeout,
                     };
+                    if let Some(pending) = self.pending_candidates.remove(&conn_gen) {
+                        self.extend_peer_candidates(&pending);
+                    }
+                    self.extend_peer_candidates(&candidates);
                     actions.push(PeerAction::StartProbe {
                         generation: conn_gen,
                         role: ProbeRole::Initiator,
-                        peer_candidates: candidates,
+                        peer_candidates: self.peer_candidates.clone(),
                     });
                 } else {
                     let current_session = self.session.as_ref().map(|session| session.peer_session);
@@ -537,6 +566,11 @@ impl PeerMachine {
                         self.seen_sessions.insert(session);
                     }
                     self.session = Some(Box::new(next));
+                    self.peer_candidates.clear();
+                    if let Some(pending) = self.pending_candidates.remove(&conn_gen) {
+                        self.extend_peer_candidates(&pending);
+                    }
+                    self.extend_peer_candidates(&candidates);
                     self.state = PeerState::Probing {
                         phase: ProbePhase::WaitSelect {
                             selected: None,
@@ -555,7 +589,28 @@ impl PeerMachine {
                     actions.push(PeerAction::StartProbe {
                         generation: conn_gen,
                         role: ProbeRole::Responder,
-                        peer_candidates: candidates,
+                        peer_candidates: self.peer_candidates.clone(),
+                    });
+                }
+            }
+            ControlMessage::Candidates {
+                conn_gen,
+                candidates,
+            } => {
+                if self.current_gen() != Some(conn_gen) {
+                    if conn_gen > self.last_gen {
+                        self.pending_candidates
+                            .entry(conn_gen)
+                            .or_default()
+                            .extend(candidates);
+                    }
+                    return;
+                }
+                let new = self.extend_peer_candidates(&candidates);
+                if !new.is_empty() && matches!(self.state, PeerState::Probing { .. }) {
+                    actions.push(PeerAction::AddCandidates {
+                        generation: conn_gen,
+                        candidates: new,
                     });
                 }
             }

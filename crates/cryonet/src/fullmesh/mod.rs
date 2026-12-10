@@ -27,6 +27,10 @@ pub(crate) enum ControlMessage {
         session: u64,
         conn_gen: u64,
     },
+    Candidates {
+        conn_gen: u64,
+        candidates: Vec<String>,
+    },
     Rekey {
         conn_gen: u64,
         index: bool,

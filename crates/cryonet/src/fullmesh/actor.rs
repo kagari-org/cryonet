@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use crate::transport::{ProbePair, ProbeRegistration, RouteHandle, Transport, TransportConfig};
+use crate::transport::{
+    Candidate, ProbePair, ProbeRegistration, RouteHandle, Transport, TransportConfig,
+};
 use anyhow::{Result, anyhow};
 use cryonet_uapi::{FullMeshStatus, PeerInfo, PendingPeer};
 use tokio::{
@@ -45,6 +47,9 @@ pub(crate) struct FullMesh {
     desired: HashSet<NodeId>,
     probes: HashMap<(NodeId, u64), Arc<Mutex<ProbeRegistration>>>,
     probe_tasks: HashMap<(NodeId, u64), JoinHandle<()>>,
+    probe_pairs: HashMap<(NodeId, u64), mpsc::Sender<Vec<ProbePair>>>,
+    candidate_rx: HashMap<NodeId, mpsc::UnboundedReceiver<Candidate>>,
+    candidate_tasks: HashMap<NodeId, JoinHandle<()>>,
 
     packet_rx: mpsc::Receiver<Packet>,
     cmd_rx: mpsc::Receiver<Command>,
@@ -128,6 +133,9 @@ impl FullMesh {
             desired: HashSet::new(),
             probes: HashMap::new(),
             probe_tasks: HashMap::new(),
+            probe_pairs: HashMap::new(),
+            candidate_rx: HashMap::new(),
+            candidate_tasks: HashMap::new(),
             packet_rx,
             cmd_rx,
             path_rx,
@@ -271,11 +279,19 @@ impl FullMesh {
     }
 
     async fn prepare_transport(&mut self, peer: NodeId) -> bool {
+        if let Some(task) = self.candidate_tasks.remove(&peer) {
+            task.abort();
+        }
+        self.candidate_rx.remove(&peer);
         match Transport::gather(self.transport_config.clone()).await {
             Ok(transport) => {
+                let updates = transport.take_candidate_updates();
                 let transport = Arc::new(transport);
                 if let Some(machine) = self.peers.get_mut(&peer) {
                     machine.set_local_candidates(transport.candidates_sdp());
+                }
+                if let Some(updates) = updates {
+                    self.candidate_rx.insert(peer, updates);
                 }
                 self.transports.insert(peer, transport);
                 true
@@ -285,6 +301,32 @@ impl FullMesh {
                 false
             }
         }
+    }
+
+    fn start_candidate_forwarder(&mut self, peer: NodeId, conn_gen: u64) {
+        if let Some(task) = self.candidate_tasks.remove(&peer) {
+            task.abort();
+        }
+        let Some(mut updates) = self.candidate_rx.remove(&peer) else {
+            return;
+        };
+        let mesh = self.mesh.clone();
+        let task = tokio::spawn(async move {
+            while let Some(candidate) = updates.recv().await {
+                let msg = ControlMessage::Candidates {
+                    conn_gen,
+                    candidates: vec![candidate.to_sdp()],
+                };
+                if mesh
+                    .send_packet_reliable(peer, Box::new(msg))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.candidate_tasks.insert(peer, task);
     }
 
     fn feed(&mut self, peer: NodeId, event: PeerEvent, now: Instant) -> Vec<PeerAction> {
@@ -345,6 +387,10 @@ impl FullMesh {
                     queue.extend(actions);
                 }
                 PeerAction::Send { msg } => {
+                    let conn_gen = match &msg {
+                        ControlMessage::Shake { conn_gen, .. } => Some(*conn_gen),
+                        _ => None,
+                    };
                     if let Err(err) = self.mesh.send_packet_reliable(peer, Box::new(msg)).await {
                         debug!("failed to send full mesh control to {peer:X}: {err:?}");
                         let generation = self
@@ -354,6 +400,8 @@ impl FullMesh {
                             .unwrap_or(0);
                         let actions = self.feed(peer, PeerEvent::ControlFailed { generation }, now);
                         queue.extend(actions);
+                    } else if let Some(conn_gen) = conn_gen {
+                        self.start_candidate_forwarder(peer, conn_gen);
                     }
                 }
                 PeerAction::StartProbe {
@@ -365,6 +413,22 @@ impl FullMesh {
                         .await;
                 }
                 PeerAction::StopProbe { generation } => self.stop_probe(peer, generation).await,
+                PeerAction::AddCandidates {
+                    generation,
+                    candidates,
+                } => {
+                    let Some(transport) = self.transports.get(&peer).cloned() else {
+                        continue;
+                    };
+                    let pairs = build_pairs(&transport, &candidates);
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    let tx = self.probe_pairs.get(&(peer, generation)).cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(pairs).await;
+                    }
+                }
                 PeerAction::OpenRoute {
                     generation,
                     local,
@@ -441,21 +505,11 @@ impl FullMesh {
         let id = format!("{lo:016x}:{hi:016x}:{generation:016x}");
         let mut pairs = build_pairs(&transport, &peer_candidates);
         pairs.truncate(64);
-        if pairs.is_empty() {
-            let actions = self.feed(
-                peer,
-                PeerEvent::ProbeFailed {
-                    generation,
-                    reason: "no candidate pairs".to_owned(),
-                },
-                Instant::now(),
-            );
-            Box::pin(self.execute_actions(peer, actions)).await;
-            return;
-        }
         let registration = transport.register_probe(id, password).await;
         let registration = Arc::new(Mutex::new(registration));
         self.probes.insert((peer, generation), registration.clone());
+        let (pair_tx, pair_rx) = mpsc::channel(16);
+        self.probe_pairs.insert((peer, generation), pair_tx);
         let window = self.config.probe_window;
         let interval = self.config.probe_interval;
         let tx = self.path_tx.clone();
@@ -464,7 +518,7 @@ impl FullMesh {
                 let registration = registration.clone();
                 tokio::spawn(async move {
                     let mut registration = registration.lock().await;
-                    match registration.probe(&pairs, window, interval).await {
+                    match registration.probe(pairs, pair_rx, window, interval).await {
                         Ok(successes) => {
                             let _ = tx
                                 .send(PathEvent::ProbeDone {
@@ -490,7 +544,7 @@ impl FullMesh {
                 let registration = registration.clone();
                 tokio::spawn(async move {
                     let registration = registration.lock().await;
-                    if let Err(err) = registration.open(&pairs, window, interval).await {
+                    if let Err(err) = registration.open(pairs, pair_rx, window, interval).await {
                         let _ = tx
                             .send(PathEvent::ProbeFailed {
                                 peer,
@@ -509,6 +563,7 @@ impl FullMesh {
         if let Some(task) = self.probe_tasks.remove(&(peer, generation)) {
             task.abort();
         }
+        self.probe_pairs.remove(&(peer, generation));
         if let Some(registration) = self.probes.remove(&(peer, generation)) {
             tokio::spawn(async move {
                 let registration = registration.lock().await;
@@ -584,6 +639,11 @@ impl FullMesh {
         }
         self.probe_tasks.retain(|(node, _), _| *node != peer);
         self.probes.retain(|(node, _), _| *node != peer);
+        self.probe_pairs.retain(|(node, _), _| *node != peer);
+        if let Some(task) = self.candidate_tasks.remove(&peer) {
+            task.abort();
+        }
+        self.candidate_rx.remove(&peer);
         self.transports.remove(&peer);
     }
 
@@ -666,7 +726,9 @@ fn build_pairs(transport: &Transport, peer_candidates: &[String]) -> Vec<ProbePa
     let mut pairs = Vec::new();
     for local in transport.candidates() {
         for (remote_sdp, remote) in &remotes {
-            if local.address.is_ipv4() != remote.address.is_ipv4() {
+            if local.address.is_ipv4() != remote.address.is_ipv4()
+                || !transport.allows_candidate(remote.address)
+            {
                 continue;
             }
             pairs.push(ProbePair {

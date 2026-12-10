@@ -1,6 +1,6 @@
-use std::{net::SocketAddr, time::Duration};
+use std::net::SocketAddr;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use bytecodec::{DecodeExt, EncodeExt};
 use stun_codec::{
     Message, MessageClass, MessageDecoder, MessageEncoder, TransactionId,
@@ -10,8 +10,6 @@ use stun_codec::{
         methods::BINDING,
     },
 };
-use tokio::net::UdpSocket;
-use tracing::debug;
 
 pub(crate) fn random_txid() -> [u8; 12] {
     rand::random()
@@ -119,6 +117,17 @@ pub(crate) fn verify_probe_request(data: &[u8], password: &str) -> Result<[u8; 1
     Ok(out)
 }
 
+pub(crate) fn parse_binding_response(data: &[u8]) -> Option<([u8; 12], SocketAddr)> {
+    let message = decode(data).ok()?;
+    if message.class() != MessageClass::SuccessResponse || message.method() != BINDING {
+        return None;
+    }
+    let mapped = message.get_attribute::<XorMappedAddress>()?;
+    let mut txid = [0u8; 12];
+    txid.copy_from_slice(message.transaction_id().as_bytes());
+    Some((txid, mapped.address()))
+}
+
 pub(crate) fn parse_probe_response(data: &[u8], password: &str) -> Result<([u8; 12], SocketAddr)> {
     let message = decode(data)?;
     if message.class() != MessageClass::SuccessResponse || message.method() != BINDING {
@@ -137,43 +146,4 @@ pub(crate) fn parse_probe_response(data: &[u8], password: &str) -> Result<([u8; 
     let mut out = [0u8; 12];
     out.copy_from_slice(&txid);
     Ok((out, mapped.address()))
-}
-
-pub(crate) async fn discover(
-    socket: &UdpSocket,
-    server: SocketAddr,
-    timeout: Duration,
-) -> Result<SocketAddr> {
-    let txid = random_txid();
-    let request = binding_request(txid)?;
-    socket
-        .send_to(&request, server)
-        .await
-        .with_context(|| format!("failed to send STUN Binding to {server}"))?;
-    let mut buf = [0u8; 2048];
-    loop {
-        let (len, from) = tokio::time::timeout(timeout, socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| anyhow!("STUN Binding to {server} timed out"))??;
-        if from != server {
-            debug!("ignoring STUN response from unexpected source {from}");
-            continue;
-        }
-        let message = match decode(&buf[..len]) {
-            Ok(message) => message,
-            Err(err) => {
-                debug!("failed to decode STUN response from {from}: {err}");
-                continue;
-            }
-        };
-        if message.class() != MessageClass::SuccessResponse || message.method() != BINDING {
-            continue;
-        }
-        if *message.transaction_id().as_bytes() != txid {
-            continue;
-        }
-        if let Some(mapped) = message.get_attribute::<XorMappedAddress>() {
-            return Ok(mapped.address());
-        }
-    }
 }
