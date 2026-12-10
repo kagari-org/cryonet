@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use crate::transport::{ProbePair, ProbeRegistration, RouteHandle, Transport};
+use crate::transport::{ProbePair, ProbeRegistration, RouteHandle, Transport, TransportConfig};
 use anyhow::{Result, anyhow};
 use cryonet_uapi::{FullMeshStatus, PeerInfo, PendingPeer};
 use tokio::{
@@ -36,7 +36,8 @@ pub(crate) struct FullMesh {
     mesh: MeshHandle,
     registry: crate::fullmesh::registry::RegistryHandle,
     dm: Rc<Mutex<TunManager>>,
-    transport: Arc<Transport>,
+    transport_config: TransportConfig,
+    transports: HashMap<NodeId, Arc<Transport>>,
     encrypt_local: bool,
     pmtu: bool,
 
@@ -86,7 +87,7 @@ impl FullMesh {
         mesh: MeshHandle,
         registry: crate::fullmesh::registry::RegistryHandle,
         dm: Rc<Mutex<TunManager>>,
-        transport: Arc<Transport>,
+        transport_config: TransportConfig,
         encrypt_local: bool,
         pmtu: bool,
     ) -> Result<FullMeshHandle> {
@@ -121,7 +122,8 @@ impl FullMesh {
             mesh,
             registry,
             dm,
-            transport,
+            transport_config,
+            transports: HashMap::new(),
             peers: HashMap::new(),
             desired: HashSet::new(),
             probes: HashMap::new(),
@@ -183,6 +185,12 @@ impl FullMesh {
             return;
         };
         self.ensure_peer(src);
+        if matches!(&payload, ControlMessage::Shake { .. })
+            && !self.peers.get(&src).is_some_and(PeerMachine::is_active)
+            && !self.prepare_transport(src).await
+        {
+            return;
+        }
         let actions = self.feed(src, PeerEvent::Control { msg: payload }, Instant::now());
         self.execute_actions(src, actions).await;
     }
@@ -256,10 +264,27 @@ impl FullMesh {
             peer,
             is_initiator(self.id, peer),
             self.session,
-            self.transport.candidates_sdp(),
+            Vec::new(),
             self.config,
         );
         self.peers.insert(peer, machine);
+    }
+
+    async fn prepare_transport(&mut self, peer: NodeId) -> bool {
+        match Transport::gather(self.transport_config.clone()).await {
+            Ok(transport) => {
+                let transport = Arc::new(transport);
+                if let Some(machine) = self.peers.get_mut(&peer) {
+                    machine.set_local_candidates(transport.candidates_sdp());
+                }
+                self.transports.insert(peer, transport);
+                true
+            }
+            Err(err) => {
+                debug!("failed to gather transport for {peer:X}: {err:#}");
+                false
+            }
+        }
     }
 
     fn feed(&mut self, peer: NodeId, event: PeerEvent, now: Instant) -> Vec<PeerAction> {
@@ -311,6 +336,9 @@ impl FullMesh {
             let now = Instant::now();
             match action {
                 PeerAction::RequestDial => {
+                    if !self.prepare_transport(peer).await {
+                        continue;
+                    }
                     let generation = self.next_conn_gen;
                     self.next_conn_gen = self.next_conn_gen.wrapping_add(1);
                     let actions = self.feed(peer, PeerEvent::Dial { generation }, now);
@@ -342,7 +370,7 @@ impl FullMesh {
                     local,
                     remote,
                 } => {
-                    let result = self.open_route(local, remote).await;
+                    let result = self.open_route(peer, local, remote).await;
                     let actions =
                         self.feed(peer, PeerEvent::RouteOpened { generation, result }, now);
                     queue.extend(actions);
@@ -386,6 +414,18 @@ impl FullMesh {
         role: ProbeRole,
         peer_candidates: Vec<String>,
     ) {
+        let Some(transport) = self.transports.get(&peer).cloned() else {
+            let actions = self.feed(
+                peer,
+                PeerEvent::ProbeFailed {
+                    generation,
+                    reason: "transport is not ready".to_owned(),
+                },
+                Instant::now(),
+            );
+            Box::pin(self.execute_actions(peer, actions)).await;
+            return;
+        };
         let Some(machine) = self.peers.get(&peer) else {
             return;
         };
@@ -399,7 +439,7 @@ impl FullMesh {
             (peer, self.id)
         };
         let id = format!("{lo:016x}:{hi:016x}:{generation:016x}");
-        let mut pairs = build_pairs(&self.transport, &peer_candidates);
+        let mut pairs = build_pairs(&transport, &peer_candidates);
         pairs.truncate(64);
         if pairs.is_empty() {
             let actions = self.feed(
@@ -413,7 +453,7 @@ impl FullMesh {
             Box::pin(self.execute_actions(peer, actions)).await;
             return;
         }
-        let registration = self.transport.register_probe(id, password).await;
+        let registration = transport.register_probe(id, password).await;
         let registration = Arc::new(Mutex::new(registration));
         self.probes.insert((peer, generation), registration.clone());
         let window = self.config.probe_window;
@@ -477,16 +517,23 @@ impl FullMesh {
         }
     }
 
-    async fn open_route(&self, local: String, remote: String) -> Result<Arc<RouteHandle>, String> {
+    async fn open_route(
+        &self,
+        peer: NodeId,
+        local: String,
+        remote: String,
+    ) -> Result<Arc<RouteHandle>, String> {
+        let Some(transport) = self.transports.get(&peer).cloned() else {
+            return Err("transport is not ready".to_owned());
+        };
         let local = crate::transport::RemoteCandidate::from_sdp(&local)
             .map_err(|err| format!("invalid local candidate: {err:#}"))?;
         let remote = crate::transport::RemoteCandidate::from_sdp(&remote)
             .map_err(|err| format!("invalid remote candidate: {err:#}"))?;
-        let local_id = self
-            .transport
+        let local_id = transport
             .candidate_id(local.address)
             .ok_or_else(|| "local candidate is not ours".to_owned())?;
-        self.transport
+        transport
             .open_route(local_id, remote.address)
             .await
             .map(Arc::new)
@@ -498,12 +545,15 @@ impl FullMesh {
         peer: NodeId,
         route: Arc<RouteHandle>,
     ) -> Result<crate::fullmesh::path::Traffic, String> {
+        let Some(transport) = self.transports.get(&peer).cloned() else {
+            return Err("transport is not ready".to_owned());
+        };
         let Some(session) = self.peers.get(&peer).and_then(PeerMachine::session) else {
             return Err("session disappeared".to_owned());
         };
         let (sender, receiver, traffic) =
             session.attachment(self.id, peer, route, self.encrypt_local);
-        let pmtu = self.pmtu && self.transport.pmtu_supported();
+        let pmtu = self.pmtu && transport.pmtu_supported();
         let mut dm = self.dm.lock().await;
         dm.connected(peer, sender, receiver, pmtu)
             .await
@@ -534,6 +584,7 @@ impl FullMesh {
         }
         self.probe_tasks.retain(|(node, _), _| *node != peer);
         self.probes.retain(|(node, _), _| *node != peer);
+        self.transports.remove(&peer);
     }
 
     async fn status(&self) -> Result<FullMeshStatus> {

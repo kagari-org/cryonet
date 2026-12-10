@@ -207,26 +207,23 @@ async fn main() -> Result<()> {
                     args.ipv6_subnet,
                     args.mtu,
                 )?));
-                let transport = Arc::new(
-                    crate::transport::Transport::gather(crate::transport::TransportConfig {
-                        stun_servers: args
-                            .stun_servers
-                            .iter()
-                            .map(|server| crate::transport::StunServer::parse(server))
-                            .collect::<Result<Vec<_>>>()?,
-                        candidate_filter_prefixes: args.candidate_filter_prefixes.clone(),
-                        pmtu,
-                        ..Default::default()
-                    })
-                    .await?,
-                );
+                let transport_config = crate::transport::TransportConfig {
+                    stun_servers: args
+                        .stun_servers
+                        .iter()
+                        .map(|server| crate::transport::StunServer::parse(server))
+                        .collect::<Result<Vec<_>>>()?,
+                    candidate_filter_prefixes: args.candidate_filter_prefixes.clone(),
+                    pmtu,
+                    ..Default::default()
+                };
                 let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;
                 let fm = FullMesh::new(
                     id,
                     mesh.clone(),
                     registry.clone(),
                     dm.clone(),
-                    transport,
+                    transport_config,
                     !args.no_encrypt_local,
                     pmtu,
                 )

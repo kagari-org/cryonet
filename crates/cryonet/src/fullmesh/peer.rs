@@ -244,6 +244,10 @@ impl PeerMachine {
         self.desired = desired;
     }
 
+    pub(crate) fn set_local_candidates(&mut self, candidates: Vec<String>) {
+        self.local_candidates = candidates;
+    }
+
     pub(crate) fn is_desired(&self) -> bool {
         self.desired
     }
