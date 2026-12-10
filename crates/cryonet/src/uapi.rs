@@ -28,7 +28,7 @@ use tokio::{
 use tracing::{debug, error};
 use uuid::Uuid;
 
-async fn collect_stats(
+pub(crate) async fn collect_stats(
     mesh: &MeshHandle,
     igp: &IgpHandle,
     fm: &FullMeshHandle,

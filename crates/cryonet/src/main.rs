@@ -28,6 +28,7 @@ mod connection;
 mod errors;
 mod fullmesh;
 mod mesh;
+mod metrics;
 mod state;
 mod transport;
 mod uapi;
@@ -96,6 +97,9 @@ struct Args {
     /// Disable encryption for private-network peers (insecure).
     #[clap(env, long, default_value_t = false)]
     no_encrypt_local: bool,
+    /// Serve Prometheus metrics at this HTTP address.
+    #[clap(env, long)]
+    metrics_listen: Option<SocketAddr>,
 }
 
 fn default_name() -> String {
@@ -228,8 +232,22 @@ async fn main() -> Result<()> {
                     pmtu,
                 )
                 .await?;
+                let metrics = args.metrics_listen.map(|addr| {
+                    let state = metrics::MetricsState::new(
+                        mesh.clone(),
+                        igp.clone(),
+                        fm.clone(),
+                        registry.clone(),
+                        info.clone(),
+                        started_at,
+                    );
+                    (addr, state)
+                });
                 let _uapi =
                     Uapi::new(mesh, igp, fm, registry, mgr, info, started_at, ctl_path).await?;
+                if let Some((addr, state)) = metrics {
+                    metrics::start(addr, state).await?;
+                }
 
                 pending().await
             };

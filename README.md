@@ -59,6 +59,18 @@ cryoc full-mesh-peers   per-peer direct paths, interfaces, and counters
 
 `cryoc info` shows general daemon status.
 
+## Metrics
+
+Pass `--metrics-listen` to expose Prometheus metrics:
+
+```bash
+cryonet --metrics-listen 127.0.0.1:9101 ...
+curl http://127.0.0.1:9101/metrics
+```
+
+The endpoint exposes mesh, IGP, full-mesh, registry, and per-peer counters.
+It is disabled unless `--metrics-listen` is set.
+
 ## Build
 
 ```bash
