@@ -18,6 +18,9 @@ use crate::{
     utils::{Instant, jitter},
 };
 
+const MAX_PEER_CANDIDATES: usize = 256;
+const MAX_PENDING_GENERATIONS: usize = 4;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PeerConfig {
     pub(crate) handshake_timeout: Duration,
@@ -263,6 +266,9 @@ impl PeerMachine {
     fn extend_peer_candidates(&mut self, candidates: &[String]) -> Vec<String> {
         let mut new = Vec::new();
         for candidate in candidates {
+            if self.peer_candidates.len() >= MAX_PEER_CANDIDATES {
+                break;
+            }
             if !self.peer_candidates.contains(candidate) {
                 self.peer_candidates.push(candidate.clone());
                 new.push(candidate.clone());
@@ -599,10 +605,15 @@ impl PeerMachine {
             } => {
                 if self.current_gen() != Some(conn_gen) {
                     if conn_gen > self.last_gen {
-                        self.pending_candidates
-                            .entry(conn_gen)
-                            .or_default()
-                            .extend(candidates);
+                        if !self.pending_candidates.contains_key(&conn_gen)
+                            && self.pending_candidates.len() >= MAX_PENDING_GENERATIONS
+                        {
+                            return;
+                        }
+                        let pending = self.pending_candidates.entry(conn_gen).or_default();
+                        if pending.len() < MAX_PEER_CANDIDATES {
+                            pending.extend(candidates);
+                        }
                     }
                     return;
                 }
@@ -814,14 +825,29 @@ impl PeerMachine {
         actions: &mut Vec<PeerAction>,
     ) {
         if self.current_gen() != Some(generation) {
+            if let Ok(route) = &result {
+                actions.push(PeerAction::CloseRoute {
+                    route: route.clone(),
+                });
+            }
             return;
         }
         let PeerState::Probing { phase, .. } = &mut self.state else {
+            if let Ok(route) = &result {
+                actions.push(PeerAction::CloseRoute {
+                    route: route.clone(),
+                });
+            }
             return;
         };
         match phase {
             ProbePhase::WaitSelect { selected, route } => {
                 let Some(selected) = selected.clone() else {
+                    if let Ok(route) = &result {
+                        actions.push(PeerAction::CloseRoute {
+                            route: route.clone(),
+                        });
+                    }
                     return;
                 };
                 match result {
@@ -1044,7 +1070,15 @@ impl PeerMachine {
 
     fn leave_active(&mut self, actions: &mut Vec<PeerAction>) {
         match &self.state {
-            PeerState::Probing { .. } => {
+            PeerState::Probing { phase, .. } => {
+                let route = match phase {
+                    ProbePhase::Collecting => None,
+                    ProbePhase::AwaitAccept { route, .. }
+                    | ProbePhase::WaitSelect { route, .. } => route.clone(),
+                };
+                if let Some(route) = route {
+                    actions.push(PeerAction::CloseRoute { route });
+                }
                 if let Some(generation) = self.current_gen() {
                     actions.push(PeerAction::StopProbe { generation });
                 }

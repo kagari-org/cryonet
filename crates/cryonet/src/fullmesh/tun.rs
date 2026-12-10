@@ -435,8 +435,17 @@ async fn send_loop(
                         .as_mut()
                         .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
+                let len = bytes.len() as u16;
                 if let Err(err) = sender.send(bytes).await {
                     report_send_error(&mut last_send_error, node_id, false, &err);
+                    if is_message_too_long(&err)
+                        && let Some(prober) = prober.as_mut()
+                    {
+                        prober.on_send_error(Instant::now(), len);
+                        mtu_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
+                    }
                 }
             }
         }
@@ -602,8 +611,17 @@ async fn send_loop_batch(
                         .as_mut()
                         .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
                 }
+                let len = packets.iter().map(Bytes::len).max().unwrap_or(0) as u16;
                 if let Err(err) = sender.send_batch(&packets).await {
                     report_send_error(&mut last_send_error, node_id, true, &err);
+                    if is_message_too_long(&err)
+                        && let Some(prober) = prober.as_mut()
+                    {
+                        prober.on_send_error(Instant::now(), len);
+                        mtu_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
+                    }
                 }
             }
         }
@@ -670,10 +688,14 @@ async fn recv_loop_batch(
 
 async fn drive_prober(node_id: NodeId, sender: &mut PathSender, prober: &mut MtuProber) {
     let now = Instant::now();
-    if let Some(frame) = prober.poll(now)
-        && let Err(err) = sender.send(frame).await
-    {
-        debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+    if let Some(frame) = prober.poll(now) {
+        let len = frame.len() as u16;
+        if let Err(err) = sender.send(frame).await {
+            debug!("Failed to send MTU probe to node {node_id:X}: {err}");
+            if is_message_too_long(&err) {
+                prober.on_send_error(Instant::now(), len);
+            }
+        }
     }
 }
 
@@ -682,6 +704,12 @@ async fn next_control(rx: &mut Option<mpsc::Receiver<ControlFrame>>) -> Option<C
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
+}
+
+fn is_message_too_long(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| error.raw_os_error() == Some(libc::EMSGSIZE))
 }
 
 fn report_send_error(

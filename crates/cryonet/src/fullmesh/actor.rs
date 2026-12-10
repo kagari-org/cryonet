@@ -478,6 +478,15 @@ impl FullMesh {
         role: ProbeRole,
         peer_candidates: Vec<String>,
     ) {
+        let stale = self
+            .probes
+            .keys()
+            .filter(|(node, _)| *node == peer)
+            .copied()
+            .collect::<Vec<_>>();
+        for key in stale {
+            self.stop_probe(key.0, key.1).await;
+        }
         let Some(transport) = self.transports.get(&peer).cloned() else {
             let actions = self.feed(
                 peer,
@@ -565,10 +574,8 @@ impl FullMesh {
         }
         self.probe_pairs.remove(&(peer, generation));
         if let Some(registration) = self.probes.remove(&(peer, generation)) {
-            tokio::spawn(async move {
-                let registration = registration.lock().await;
-                registration.close().await;
-            });
+            let registration = registration.lock().await;
+            registration.close().await;
         }
     }
 

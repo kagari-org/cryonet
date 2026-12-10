@@ -161,6 +161,11 @@ impl MtuSnapshot {
         self.set_state(MtuState::Confirmed);
     }
 
+    fn set_searching_limit(&self, limit: u16) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.set_state(MtuState::Searching);
+    }
+
     pub(crate) fn view(&self) -> MtuView {
         let Some(limit) = self.limit() else {
             return MtuView {
@@ -253,6 +258,27 @@ impl MtuProber {
             return false;
         }
         self.confirm_due = Some(now + PMTU_CONFIRM_INTERVAL);
+        true
+    }
+
+    pub(crate) fn on_send_error(&mut self, now: Instant, size: u16) -> bool {
+        let upper = size.saturating_sub(1);
+        if self.snapshot.state() == MtuState::Searching && self.active.is_some() {
+            if upper < self.lo {
+                self.fail(now);
+            } else {
+                self.hi = self.hi.min(upper);
+            }
+            return true;
+        }
+        self.active = None;
+        self.confirmed = false;
+        self.confirm_due = None;
+        self.confirm = 0;
+        self.lo = self.floor;
+        self.hi = upper.clamp(self.floor, self.ceiling);
+        self.next_round = now;
+        self.snapshot.set_searching_limit(self.floor);
         true
     }
 
@@ -476,6 +502,21 @@ mod tests {
         }
         assert_eq!(snapshot.state(), MtuState::Confirmed);
         (prober, snapshot, now)
+    }
+
+    #[test]
+    fn local_send_error_researches_below_failed_size() {
+        let (mut prober, snapshot, now) = confirmed_prober();
+        assert_eq!(snapshot.limit(), Some(1452));
+        assert!(prober.on_send_error(now, 1452));
+        assert_eq!(snapshot.state(), MtuState::Searching);
+        assert_eq!(snapshot.limit(), Some(1280));
+        let frame = prober.poll(now).expect("search probe");
+        let size = match parse(&frame).unwrap() {
+            ControlFrame::Probe { size, .. } => size,
+            _ => panic!("expected probe"),
+        };
+        assert!(size < 1452);
     }
 
     #[test]

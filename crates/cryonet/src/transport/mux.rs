@@ -294,7 +294,13 @@ impl RouteHandle {
     }
 
     pub async fn close(&self) {
-        self.mux.routes.write().await.remove(&self.key);
+        let mut routes = self.mux.routes.write().await;
+        if routes
+            .get(&self.key)
+            .is_some_and(|route| Arc::ptr_eq(route, &self.inner))
+        {
+            routes.remove(&self.key);
+        }
     }
 }
 
@@ -318,12 +324,12 @@ impl ProbeRegistration {
             if now >= deadline || select_at.is_some_and(|at| now >= at) {
                 break;
             }
-            if select_at.is_none() && now >= next_send {
+            if now >= next_send {
                 self.send_round(&pairs, true).await?;
                 next_send = now + wait;
                 wait = (wait * 2).min(Duration::from_secs(1));
             }
-            let wake = select_at.unwrap_or(next_send).min(deadline);
+            let wake = next_send.min(select_at.unwrap_or(deadline)).min(deadline);
             tokio::select! {
                 Some(success) = self.success_rx.recv() => {
                     if let Some(pair) = pairs.get(success.index) {
@@ -355,7 +361,7 @@ impl ProbeRegistration {
                     }
                 }
                 _ = time::sleep_until(wake) => {
-                    if select_at.is_some() {
+                    if select_at.is_some_and(|at| Instant::now() >= at) {
                         break;
                     }
                 }
@@ -608,7 +614,8 @@ async fn handle_stun(inner: &Arc<Inner>, socket: &Arc<UdpSocket>, from: SocketAd
             }
         }
         stun_codec::MessageClass::SuccessResponse => {
-            if let Some(tx) = inner.probe_txs.lock().await.remove(&txid) {
+            let probe = inner.probe_txs.lock().await.remove(&txid);
+            if let Some(tx) = probe {
                 let Ok((_, mapped)) = stun::parse_probe_response(bytes, &tx.password) else {
                     return;
                 };
@@ -622,10 +629,11 @@ async fn handle_stun(inner: &Arc<Inner>, socket: &Arc<UdpSocket>, from: SocketAd
                     .await;
                 return;
             }
-            if let Some((_, mapped)) = stun::parse_binding_response(bytes)
-                && let Some(tx) = inner.stun_txs.lock().await.remove(&txid)
-            {
-                let _ = tx.send(mapped);
+            if let Some((_, mapped)) = stun::parse_binding_response(bytes) {
+                let stun = inner.stun_txs.lock().await.remove(&txid);
+                if let Some(tx) = stun {
+                    let _ = tx.send(mapped);
+                }
             }
         }
         _ => {}
