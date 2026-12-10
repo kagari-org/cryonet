@@ -46,7 +46,7 @@ impl Default for PeerConfig {
             connect_interval: Duration::from_secs(10),
             rekey_timeout: Duration::from_secs(30),
             backoff_min: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(10),
+            backoff_max: Duration::from_secs(600),
             backoff_jitter: 0.2,
         }
     }
@@ -111,6 +111,7 @@ pub(crate) enum PeerState {
     Backoff {
         attempt: u32,
         until: Instant,
+        delay: Duration,
         reason: BackoffReason,
     },
     Closed,
@@ -326,14 +327,14 @@ impl PeerMachine {
                     None,
                 )
             }
-            PeerState::Backoff { until, attempt, .. } => (
+            PeerState::Backoff { until, delay, .. } => (
                 ConnState::Connecting,
                 None,
                 None,
                 false,
                 0,
                 0,
-                Some(((*until - now).as_millis() as i64, *attempt as u64)),
+                Some(((*until - now).as_millis() as i64, delay.as_millis() as u64)),
             ),
             PeerState::Closed => (ConnState::Closed, None, None, false, 0, 0, None),
             _ => (ConnState::Connecting, None, None, false, 0, 0, None),
@@ -370,9 +371,11 @@ impl PeerMachine {
                     if self.initiator {
                         actions.push(PeerAction::RequestDial);
                     } else {
+                        let delay = self.interval(self.config.connect_interval);
                         self.state = PeerState::Backoff {
                             attempt: 0,
-                            until: now + self.interval(self.config.connect_interval),
+                            until: now + delay,
+                            delay,
                             reason: BackoffReason::PeerRequest,
                         };
                     }
@@ -650,6 +653,7 @@ impl PeerMachine {
                 self.state = PeerState::Backoff {
                     attempt: 0,
                     until: now,
+                    delay: Duration::ZERO,
                     reason: BackoffReason::PeerRequest,
                 };
                 actions.push(PeerAction::RequestDial);
@@ -970,7 +974,7 @@ impl PeerMachine {
     }
 
     fn tick(&mut self, now: Instant, actions: &mut Vec<PeerAction>) {
-        let connect_interval = self.interval(self.config.connect_interval);
+        let config = self.config;
         match &mut self.state {
             PeerState::Dialing { deadline } => {
                 if now >= *deadline {
@@ -1034,14 +1038,24 @@ impl PeerMachine {
                     *rekey_pending = false;
                 }
             }
-            PeerState::Backoff { until, reason, .. } => {
+            PeerState::Backoff {
+                until,
+                delay,
+                attempt,
+                reason,
+                ..
+            } => {
                 if now >= *until {
                     tracing::debug!(?reason, "node {:X}: retrying backoff", self.peer);
                     if self.initiator {
                         actions.push(PeerAction::RequestDial);
                     } else {
                         let seen_gen = (self.last_gen > 0).then_some(self.last_gen);
-                        *until = now + connect_interval;
+                        let next_attempt = attempt.saturating_add(1);
+                        let next_delay = backoff_delay(config, next_attempt);
+                        *attempt = next_attempt;
+                        *until = now + next_delay;
+                        *delay = next_delay;
                         actions.push(PeerAction::Send {
                             msg: ControlMessage::ConnectRequest {
                                 responder_session: self.local_session,
@@ -1056,9 +1070,11 @@ impl PeerMachine {
                     if self.initiator {
                         actions.push(PeerAction::RequestDial);
                     } else {
+                        let delay = self.interval(self.config.connect_interval);
                         self.state = PeerState::Backoff {
                             attempt: 0,
-                            until: now + self.interval(self.config.connect_interval),
+                            until: now + delay,
+                            delay,
                             reason: BackoffReason::PeerRequest,
                         };
                     }
@@ -1111,22 +1127,24 @@ impl PeerMachine {
         self.state = PeerState::Backoff {
             attempt,
             until: now + delay,
+            delay,
             reason,
         };
     }
 
     fn backoff(&self, attempt: u32) -> Duration {
-        let shift = attempt.min(8);
-        let base = self.config.backoff_min.saturating_mul(1u32 << shift);
-        jitter(
-            base.min(self.config.backoff_max),
-            self.config.backoff_jitter,
-        )
+        backoff_delay(self.config, attempt)
     }
 
     fn interval(&self, base: Duration) -> Duration {
         jitter(base, self.config.backoff_jitter)
     }
+}
+
+fn backoff_delay(config: PeerConfig, attempt: u32) -> Duration {
+    let shift = attempt.min(16);
+    let base = config.backoff_min.saturating_mul(1u32 << shift);
+    jitter(base.min(config.backoff_max), config.backoff_jitter)
 }
 
 #[cfg(test)]
@@ -1143,6 +1161,13 @@ mod tests {
             include_loopback: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn backoff_reaches_ten_minute_cap() {
+        let delay = backoff_delay(PeerConfig::default(), 16);
+        assert!(delay >= Duration::from_secs(8 * 60));
+        assert!(delay <= Duration::from_secs(12 * 60));
     }
 
     fn send_shake(actions: &[PeerAction]) -> ControlMessage {
