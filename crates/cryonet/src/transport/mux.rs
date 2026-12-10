@@ -75,6 +75,8 @@ struct Inner {
     probes: Mutex<HashMap<String, String>>,
     probe_txs: Mutex<HashMap<[u8; 12], ProbeTx>>,
     stun_txs: Mutex<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
+    candidate_tx: mpsc::UnboundedSender<Candidate>,
+    srflx_refreshing: std::sync::atomic::AtomicBool,
     pmtu_supported: bool,
 }
 
@@ -141,6 +143,8 @@ impl Transport {
             probes: Mutex::new(HashMap::new()),
             probe_txs: Mutex::new(HashMap::new()),
             stun_txs: Mutex::new(HashMap::new()),
+            candidate_tx: update_tx.clone(),
+            srflx_refreshing: std::sync::atomic::AtomicBool::new(false),
             pmtu_supported,
         });
         let mut tasks = Vec::new();
@@ -167,6 +171,21 @@ impl Transport {
 
     pub fn take_candidate_updates(&self) -> Option<mpsc::UnboundedReceiver<Candidate>> {
         self.updates.lock().unwrap().take()
+    }
+
+    pub fn refresh_srflx(&self) {
+        use std::sync::atomic::Ordering;
+        if self.inner.sockets.is_empty() || self.inner.stun_servers.is_empty() {
+            return;
+        }
+        if self.inner.srflx_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            gather_srflx_stream(inner.clone(), inner.candidate_tx.clone()).await;
+            inner.srflx_refreshing.store(false, Ordering::Release);
+        });
     }
 
     pub fn candidates(&self) -> Vec<Candidate> {
@@ -598,19 +617,24 @@ async fn handle_stun(inner: &Arc<Inner>, socket: &Arc<UdpSocket>, from: SocketAd
     match class {
         stun_codec::MessageClass::Request => {
             let Ok((_, username)) = stun::parse_probe_request(bytes) else {
+                debug!("malformed STUN probe request from {from}");
                 return;
             };
             let password = inner.probes.lock().await.get(&username).cloned();
             let Some(password) = password else {
+                debug!("STUN probe from {from} has no registration for {username}");
                 return;
             };
             if stun::verify_probe_request(bytes, &password).is_err() {
+                debug!("STUN probe from {from} failed integrity for {username}");
                 return;
             }
-            if let Ok(response) = stun::probe_response(txid, from, &password)
-                && let Err(err) = socket.send_to(&response, from).await
-            {
-                debug!("failed to send STUN probe response to {from}: {err}");
+            if let Ok(response) = stun::probe_response(txid, from, &password) {
+                if let Err(err) = socket.send_to(&response, from).await {
+                    debug!("failed to send STUN probe response to {from}: {err}");
+                } else {
+                    trace!("sent STUN probe response to {from} for {username}");
+                }
             }
         }
         stun_codec::MessageClass::SuccessResponse => {

@@ -48,7 +48,7 @@ pub(crate) struct FullMesh {
     probes: HashMap<(NodeId, u64), Arc<Mutex<ProbeRegistration>>>,
     probe_tasks: HashMap<(NodeId, u64), JoinHandle<()>>,
     probe_pairs: HashMap<(NodeId, u64), mpsc::Sender<Vec<ProbePair>>>,
-    candidate_rx: HashMap<NodeId, mpsc::UnboundedReceiver<Candidate>>,
+    candidate_rx: HashMap<NodeId, Arc<Mutex<mpsc::UnboundedReceiver<Candidate>>>>,
     candidate_tasks: HashMap<NodeId, JoinHandle<()>>,
 
     packet_rx: mpsc::Receiver<Packet>,
@@ -291,7 +291,8 @@ impl FullMesh {
                     machine.set_local_candidates(transport.candidates_sdp());
                 }
                 if let Some(updates) = updates {
-                    self.candidate_rx.insert(peer, updates);
+                    self.candidate_rx
+                        .insert(peer, Arc::new(Mutex::new(updates)));
                 }
                 self.transports.insert(peer, transport);
                 true
@@ -307,12 +308,19 @@ impl FullMesh {
         if let Some(task) = self.candidate_tasks.remove(&peer) {
             task.abort();
         }
-        let Some(mut updates) = self.candidate_rx.remove(&peer) else {
+        let Some(updates) = self.candidate_rx.get(&peer).cloned() else {
             return;
         };
         let mesh = self.mesh.clone();
         let task = tokio::spawn(async move {
-            while let Some(candidate) = updates.recv().await {
+            loop {
+                let candidate = {
+                    let mut updates = updates.lock().await;
+                    updates.recv().await
+                };
+                let Some(candidate) = candidate else {
+                    break;
+                };
                 let msg = ControlMessage::Candidates {
                     conn_gen,
                     candidates: vec![candidate.to_sdp()],
@@ -387,6 +395,28 @@ impl FullMesh {
                     queue.extend(actions);
                 }
                 PeerAction::Send { msg } => {
+                    let msg = match msg {
+                        ControlMessage::Shake {
+                            candidates,
+                            public_key,
+                            session,
+                            conn_gen,
+                        } => {
+                            let candidates = self
+                                .transports
+                                .get(&peer)
+                                .map(|transport| transport.candidates_sdp())
+                                .filter(|candidates| !candidates.is_empty())
+                                .unwrap_or(candidates);
+                            ControlMessage::Shake {
+                                candidates,
+                                public_key,
+                                session,
+                                conn_gen,
+                            }
+                        }
+                        msg => msg,
+                    };
                     let conn_gen = match &msg {
                         ControlMessage::Shake { conn_gen, .. } => Some(*conn_gen),
                         _ => None,
@@ -506,12 +536,21 @@ impl FullMesh {
             return;
         };
         let password = session.probe_key.clone();
+        transport.refresh_srflx();
         let (lo, hi) = if self.id < peer {
             (self.id, peer)
         } else {
             (peer, self.id)
         };
         let id = format!("{lo:016x}:{hi:016x}:{generation:016x}");
+        let role_name = match role {
+            ProbeRole::Initiator => "initiator",
+            ProbeRole::Responder => "responder",
+        };
+        tracing::debug!(
+            "node {peer:X}: starting {role_name} probe generation {generation} id {id} with {} peers",
+            peer_candidates.len()
+        );
         let mut pairs = build_pairs(&transport, &peer_candidates);
         pairs.truncate(64);
         let registration = transport.register_probe(id, password).await;

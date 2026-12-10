@@ -404,6 +404,11 @@ impl PeerMachine {
                 self.state = PeerState::Dialing {
                     deadline: now + self.config.handshake_timeout,
                 };
+                tracing::debug!(
+                    "node {:X}: dial generation {generation} (initiator={})",
+                    self.peer,
+                    self.initiator
+                );
                 actions.push(PeerAction::Send {
                     msg: ControlMessage::Shake {
                         candidates: self.local_candidates.clone(),
@@ -424,6 +429,10 @@ impl PeerMachine {
                 successes,
             } => {
                 if self.current_gen() != Some(generation) {
+                    tracing::debug!(
+                        "node {:X}: ignoring stale ProbeDone for generation {generation}",
+                        self.peer
+                    );
                     return actions;
                 }
                 let PeerState::Probing { phase, .. } = &self.state else {
@@ -515,6 +524,12 @@ impl PeerMachine {
                     if !matches!(self.state, PeerState::Dialing { .. })
                         || self.current_gen() != Some(conn_gen)
                     {
+                        tracing::debug!(
+                            "node {:X}: ignoring Shake generation {conn_gen} while dialing={} current_gen={:?}",
+                            self.peer,
+                            matches!(self.state, PeerState::Dialing { .. }),
+                            self.current_gen()
+                        );
                         return;
                     }
                     let Some(local) = self.session.as_mut() else {
@@ -534,6 +549,10 @@ impl PeerMachine {
                         phase: ProbePhase::Collecting,
                         deadline: now + self.config.probe_window + self.config.select_timeout,
                     };
+                    tracing::debug!(
+                        "node {:X}: accepted Shake response generation {conn_gen}, starting initiator probe",
+                        self.peer
+                    );
                     if let Some(pending) = self.pending_candidates.remove(&conn_gen) {
                         self.extend_peer_candidates(&pending);
                     }
@@ -547,13 +566,33 @@ impl PeerMachine {
                     let current_session = self.session.as_ref().map(|session| session.peer_session);
                     if let Some(current) = current_session {
                         if session != current && self.seen_sessions.contains(&session) {
+                            tracing::debug!(
+                                "node {:X}: ignoring replayed Shake session {session}",
+                                self.peer
+                            );
                             return;
                         }
                         if session == current && conn_gen <= self.last_gen {
+                            tracing::debug!(
+                                "node {:X}: ignoring stale Shake generation {conn_gen} (last {})",
+                                self.peer,
+                                self.last_gen
+                            );
                             return;
                         }
                     } else if self.seen_sessions.contains(&session) && conn_gen <= self.last_gen {
+                        tracing::debug!(
+                            "node {:X}: ignoring stale Shake session {session} generation {conn_gen}",
+                            self.peer
+                        );
                         return;
+                    }
+                    if self.session.is_some() && conn_gen < self.last_gen {
+                        tracing::debug!(
+                            "node {:X}: accepting new Shake session {session} with lower generation {conn_gen} (last {})",
+                            self.peer,
+                            self.last_gen
+                        );
                     }
                     self.leave_active(actions);
                     let Ok(public) = parse_public_key(&public_key) else {
@@ -587,6 +626,10 @@ impl PeerMachine {
                         },
                         deadline: now + self.config.probe_window + self.config.select_timeout,
                     };
+                    tracing::debug!(
+                        "node {:X}: accepted Shake generation {conn_gen}, starting responder probe",
+                        self.peer
+                    );
                     actions.push(PeerAction::Send {
                         msg: ControlMessage::Shake {
                             candidates: self.local_candidates.clone(),
@@ -829,6 +872,10 @@ impl PeerMachine {
         actions: &mut Vec<PeerAction>,
     ) {
         if self.current_gen() != Some(generation) {
+            tracing::debug!(
+                "node {:X}: ignoring stale RouteOpened for generation {generation}",
+                self.peer
+            );
             if let Ok(route) = &result {
                 actions.push(PeerAction::CloseRoute {
                     route: route.clone(),
