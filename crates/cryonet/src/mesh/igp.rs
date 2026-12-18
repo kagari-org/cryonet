@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Error, Result};
-use cryonet_uapi::{IgpNeighbor, IgpRequest, IgpRoute, IgpSource, IgpStats, IgpStatus, NodeInfo};
+use cryonet_uapi::{IgpNeighbor, IgpRequest, IgpRoute, IgpSource, IgpStats, IgpStatus};
 use sactor::sactor;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
@@ -112,6 +112,8 @@ pub(crate) struct Route {
     pub(crate) computed_metric: u32,
     pub(crate) dst: NodeId,
     pub(crate) from: NodeId,
+    // Name advertised by the source of this route (the originator of the
+    // route, not the next hop in `from`), propagated with IGP updates.
     pub(crate) name: String,
     pub(crate) timeout: Instant,
     pub(crate) selected: bool,
@@ -663,10 +665,11 @@ impl Igp {
                 continue;
             };
             best.selected = true;
-            self.mesh.set_route(dst, best.from).await?;
+            let next_hop = best.from;
+            let name = best.name.clone();
+            self.mesh.set_route(dst, next_hop, name.clone()).await?;
 
             let distance = route_distance(best);
-            let name = best.name.clone();
 
             // advertise when the distance we send changes, not only when the FD changes
             let significant = should_advertise(
@@ -744,7 +747,9 @@ impl Igp {
     async fn export(&self) -> Result<()> {
         for ((dst, neigh), route) in &self.routes {
             if route.selected {
-                self.mesh.set_route(*dst, *neigh).await?;
+                self.mesh
+                    .set_route(*dst, *neigh, route.name.clone())
+                    .await?;
             }
         }
         Ok(())
@@ -779,21 +784,6 @@ impl Igp {
                 timeout_remaining_ms: remaining_ms(now, route.timeout),
             })
             .collect()
-    }
-
-    pub(crate) fn get_nodes(&self) -> Vec<NodeInfo> {
-        let mut nodes = self
-            .routes
-            .values()
-            .filter(|route| route.selected && route.dst != self.id)
-            .map(|route| NodeInfo {
-                id: route.dst,
-                name: route.name.clone(),
-            })
-            .collect::<Vec<_>>();
-        nodes.sort_by_key(|node| node.id);
-        nodes.dedup_by_key(|node| node.id);
-        nodes
     }
 
     pub(crate) fn get_status(&self) -> IgpStatus {

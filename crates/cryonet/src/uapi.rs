@@ -304,7 +304,7 @@ impl Uapi {
             GetIgpRoutes => GetIgpRoutesResponse(self.igp.get_routes().await?),
             GetIgpStatus => GetIgpStatusResponse(self.igp.get_status().await?),
             GetFullMeshPeers => GetFullMeshPeersResponse(self.fm.get_peers().await?),
-            GetNodes => GetNodesResponse(self.igp.get_nodes().await?),
+            GetNodes => GetNodesResponse(self.mesh.get_nodes().await?),
             GetServers => GetServersResponse(self.mgr.get_servers().await?),
             GetInfo => {
                 let mut info = self.info.clone();

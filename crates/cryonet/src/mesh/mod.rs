@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
-use cryonet_uapi::{LinkInfo, MeshStats};
+use cryonet_uapi::{LinkInfo, MeshStats, NodeInfo};
 use futures::future::join_all;
 use packet::{NodeId, Packet, PacketPayload, Payload};
 use sactor::sactor;
@@ -40,7 +40,7 @@ pub(crate) struct Mesh {
     link_send: HashMap<NodeId, Box<dyn LinkSend>>,
     link_recv_stop: HashMap<NodeId, watch::Sender<bool>>,
     link_last_recv: HashMap<NodeId, Instant>,
-    routes: HashMap<NodeId, NodeId>,
+    routes: HashMap<NodeId, MeshRoute>,
     stats: MeshCounters,
     #[allow(clippy::type_complexity)]
     dispatchees: Vec<(
@@ -73,6 +73,12 @@ struct PendingPacket {
     payload: Box<dyn Payload>,
     attempts: u32,
     next_retry: Instant,
+}
+
+pub(crate) struct MeshRoute {
+    pub(crate) next_hop: NodeId,
+    // Name learned from the source of the selected route (the route's originator)
+    pub(crate) name: String,
 }
 
 #[derive(Default)]
@@ -277,11 +283,12 @@ impl Mesh {
     }
 
     async fn send_packet_internal(&mut self, packet: Packet) -> Result<()> {
-        let Some(next_hop) = self.routes.get(&packet.dst) else {
+        let Some(route) = self.routes.get(&packet.dst) else {
             self.stats.dropped_unreachable += 1;
             return Err(CryonetError::Unreachable(packet.dst).into());
         };
-        let Some(link) = self.link_send.get_mut(next_hop) else {
+        let next_hop = route.next_hop;
+        let Some(link) = self.link_send.get_mut(&next_hop) else {
             self.stats.dropped_unreachable += 1;
             return Err(CryonetError::Unreachable(packet.dst).into());
         };
@@ -292,7 +299,7 @@ impl Mesh {
         self.stats.sent += 1;
         let res = link.send(packet).await;
         if let Err(LinkError::Closed) = res {
-            self.remove_link(*next_hop);
+            self.remove_link(next_hop);
         }
         res?;
         Ok(())
@@ -570,7 +577,7 @@ impl Mesh {
 
     pub(crate) fn remove_link(&mut self, dst: NodeId) {
         debug!("Removing link to node {dst:X}");
-        self.routes.retain(|_, &mut v| v != dst);
+        self.routes.retain(|_, route| route.next_hop != dst);
         self.received.remove(&dst);
         self.link_send.remove(&dst);
         self.link_last_recv.remove(&dst);
@@ -644,7 +651,7 @@ impl Mesh {
         }
     }
 
-    pub(crate) fn set_route(&mut self, dst: NodeId, next_hop: NodeId) {
+    pub(crate) fn set_route(&mut self, dst: NodeId, next_hop: NodeId, name: String) {
         if dst == self.id {
             // skip routes to self
             return;
@@ -654,7 +661,7 @@ impl Mesh {
             return;
         }
         debug!("Setting route: {dst:X} via {next_hop:X}");
-        self.routes.insert(dst, next_hop);
+        self.routes.insert(dst, MeshRoute { next_hop, name });
     }
 
     pub(crate) fn remove_route(&mut self, dst: NodeId) {
@@ -663,7 +670,23 @@ impl Mesh {
     }
 
     pub(crate) fn get_routes(&self) -> HashMap<NodeId, NodeId> {
-        self.routes.clone()
+        self.routes
+            .iter()
+            .map(|(dst, route)| (*dst, route.next_hop))
+            .collect()
+    }
+
+    pub(crate) fn get_nodes(&self) -> Vec<NodeInfo> {
+        let mut nodes = self
+            .routes
+            .iter()
+            .map(|(id, route)| NodeInfo {
+                id: *id,
+                name: route.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|node| node.id);
+        nodes
     }
 
     pub(crate) fn subscribe_mesh_events(&self) -> broadcast::Receiver<MeshEvent> {
@@ -887,10 +910,10 @@ mod tests {
                             .iter()
                             .any(|known| known.id == node && known.name == name)
                     };
-                    names(igp_a.get_nodes().await.unwrap(), c, "node-3")
-                        && names(igp_c.get_nodes().await.unwrap(), a, "node-1")
-                        && names(igp_b.get_nodes().await.unwrap(), a, "node-1")
-                        && names(igp_b.get_nodes().await.unwrap(), c, "node-3")
+                    names(mesh_a.get_nodes().await.unwrap(), c, "node-3")
+                        && names(mesh_c.get_nodes().await.unwrap(), a, "node-1")
+                        && names(mesh_b.get_nodes().await.unwrap(), a, "node-1")
+                        && names(mesh_b.get_nodes().await.unwrap(), c, "node-3")
                 })
                 .await,
                 "node names propagate with routes"
@@ -1362,10 +1385,10 @@ mod tests {
                     .unwrap()
             );
 
-            mesh_a.set_route(c, b).await.unwrap();
-            mesh_b.set_route(a, a).await.unwrap();
-            mesh_b.set_route(c, c).await.unwrap();
-            mesh_c.set_route(a, b).await.unwrap();
+            mesh_a.set_route(c, b, "node-c".into()).await.unwrap();
+            mesh_b.set_route(a, a, "node-a".into()).await.unwrap();
+            mesh_b.set_route(c, c, "node-c".into()).await.unwrap();
+            mesh_c.set_route(a, b, "node-a".into()).await.unwrap();
 
             mesh_a
                 .send_packet_reliable(c, Box::new(MeshTestPayload { value: 10 }))
