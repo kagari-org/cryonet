@@ -12,8 +12,10 @@ use cryonet_uapi::{
     ConnState, CryonetUapi, DaemonInfo, FullMeshStatus, IgpRoute, IgpStatus, LinkInfo, NodeId,
     NodeInfo, ServerInfo, Stats,
 };
-use tempfile::tempdir;
-use tokio::net::UnixDatagram;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 
 fn format_state(state: ConnState) -> &'static str {
     match state {
@@ -78,36 +80,65 @@ fn node_label(names: &HashMap<NodeId, String>, node: NodeId) -> String {
     }
 }
 
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        bail!("uapi message too large: {len} bytes");
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+async fn write_request(stream: &mut UnixStream, request: &CryonetUapi) -> Result<()> {
+    let payload = serde_json::to_vec(request)?;
+    if payload.len() > MAX_MESSAGE_BYTES {
+        bail!("uapi request too large: {} bytes", payload.len());
+    }
+    stream
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await?;
+    stream.write_all(&payload).await?;
+    Ok(())
+}
+
+async fn request_once(
+    ctl_path: &Path,
+    request: &CryonetUapi,
+    timeout: Duration,
+) -> Result<CryonetUapi> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = UnixStream::connect(ctl_path).await?;
+        write_request(&mut stream, request).await?;
+        let bytes = read_frame(&mut stream).await?;
+        Ok::<_, anyhow::Error>(serde_json::from_slice(&bytes)?)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for a response from the daemon"))?
+}
+
 async fn send_request(
-    socket: &UnixDatagram,
     ctl_path: &Path,
     request: &CryonetUapi,
     timeout: Duration,
 ) -> Option<CryonetUapi> {
-    let request = serde_json::to_vec(request).ok()?;
-    socket.send_to(&request, ctl_path).await.ok()?;
-    let mut buf = vec![0u8; 1 << 20];
-    let len = tokio::time::timeout(timeout, socket.recv(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    serde_json::from_slice(&buf[..len]).ok()
+    request_once(ctl_path, request, timeout).await.ok()
 }
 
-async fn fetch_names(
-    socket: &UnixDatagram,
-    ctl_path: &Path,
-    timeout: Duration,
-) -> HashMap<NodeId, String> {
+async fn fetch_names(ctl_path: &Path, timeout: Duration) -> HashMap<NodeId, String> {
     let mut names = HashMap::new();
     if let Some(CryonetUapi::GetInfoResponse(info)) =
-        send_request(socket, ctl_path, &CryonetUapi::GetInfo, timeout).await
+        send_request(ctl_path, &CryonetUapi::GetInfo, timeout).await
         && !info.name.is_empty()
     {
         names.insert(info.id, info.name);
     }
     if let Some(CryonetUapi::GetNodesResponse(nodes)) =
-        send_request(socket, ctl_path, &CryonetUapi::GetNodes, timeout).await
+        send_request(ctl_path, &CryonetUapi::GetNodes, timeout).await
     {
         names.extend(
             nodes
@@ -612,9 +643,7 @@ fn resolve_ctl_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let ctl_path = resolve_ctl_path(args.ctl_path)?;
-    let dir = tempdir()?;
-    let socket = UnixDatagram::bind(dir.path().join("cryonetc"))?;
-    let names = fetch_names(&socket, &ctl_path, Duration::from_secs(5)).await;
+    let names = fetch_names(&ctl_path, Duration::from_secs(5)).await;
 
     let time = Instant::now();
     let request = match args.subcommand {
@@ -633,14 +662,7 @@ async fn main() -> Result<()> {
         CryonetUapi::Ping(_) => Duration::from_secs(65),
         _ => Duration::from_secs(10),
     };
-    let request = serde_json::to_vec(&request)?;
-    socket.send_to(&request, &ctl_path).await?;
-
-    let mut buf = vec![0u8; 1 << 20];
-    let len = tokio::time::timeout(timeout, socket.recv(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for a response from the daemon"))??;
-    let response: CryonetUapi = serde_json::from_slice(&buf[..len])?;
+    let response = request_once(&ctl_path, &request, timeout).await?;
 
     match response {
         CryonetUapi::GetLinksResponse(links) => print_links(links, &names),

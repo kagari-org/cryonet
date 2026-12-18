@@ -426,7 +426,6 @@ dependencies = [
  "clap-num",
  "cryonet-uapi",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 

@@ -1,8 +1,7 @@
 use std::{
     any::Any,
     collections::HashMap,
-    io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant as StdInstant},
 };
 
@@ -15,18 +14,89 @@ use crate::{
         packet::{Packet, Payload},
     },
 };
-use anyhow::{Error, Result};
+use anyhow::{Error, Result, anyhow};
 use cryonet_uapi::{ConnState, CryonetUapi, DaemonInfo, FullMeshStats, Stats};
 use sactor::sactor;
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{create_dir_all, remove_file},
-    net::UnixDatagram,
-    sync::mpsc,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot},
     time::{Instant, Interval, interval},
 };
 use tracing::{debug, error};
 use uuid::Uuid;
+
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+struct Request {
+    command: CryonetUapi,
+    reply: oneshot::Sender<CryonetUapi>,
+}
+
+async fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        return Err(anyhow!("uapi message too large: {len} bytes"));
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+async fn write_frame(stream: &mut UnixStream, response: &CryonetUapi) -> Result<()> {
+    let payload = serde_json::to_vec(response)?;
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return Err(anyhow!("uapi response too large: {} bytes", payload.len()));
+    }
+    stream
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await?;
+    stream.write_all(&payload).await?;
+    Ok(())
+}
+
+async fn serve_connection(mut stream: UnixStream, request_tx: mpsc::Sender<Request>) -> Result<()> {
+    let bytes = read_frame(&mut stream).await?;
+    let command: CryonetUapi = match serde_json::from_slice(&bytes) {
+        Ok(command) => command,
+        Err(err) => {
+            let response = CryonetUapi::Error(format!("invalid request: {err}"));
+            return write_frame(&mut stream, &response).await;
+        }
+    };
+    let (reply, response) = oneshot::channel();
+    request_tx
+        .send(Request { command, reply })
+        .await
+        .map_err(|_| anyhow!("uapi actor is gone"))?;
+    let response = response
+        .await
+        .map_err(|_| anyhow!("uapi actor dropped the request"))?;
+    write_frame(&mut stream, &response).await
+}
+
+async fn accept_loop(listener: UnixListener, request_tx: mpsc::Sender<Request>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let request_tx = request_tx.clone();
+                tokio::task::spawn_local(async move {
+                    if let Err(err) = serve_connection(stream, request_tx).await {
+                        debug!("uapi connection failed: {err:#}");
+                    }
+                });
+            }
+            Err(err) => {
+                error!("Failed to accept uapi connection: {err:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
 
 pub(crate) async fn collect_stats(
     mesh: &MeshHandle,
@@ -69,13 +139,12 @@ pub(crate) struct Uapi {
     info: DaemonInfo,
     started_at: StdInstant,
 
-    socket: UnixDatagram,
-    buf: [u8; 1024],
+    request_rx: mpsc::Receiver<Request>,
     packet_rx: mpsc::Receiver<Packet>,
     gc_ticker: Interval,
     ping_timeout: Duration,
 
-    ping: HashMap<Uuid, (PathBuf, Instant)>,
+    ping: HashMap<Uuid, (oneshot::Sender<CryonetUapi>, Instant)>,
 }
 
 #[typetag::serde]
@@ -130,7 +199,8 @@ impl Uapi {
             create_dir_all(parent).await?;
         }
         let _ = remove_file(&path).await;
-        let socket = UnixDatagram::bind(path).unwrap();
+        let listener = UnixListener::bind(&path)?;
+        let (request_tx, request_rx) = mpsc::channel(64);
         let packet_rx = mesh
             .add_dispatchee(Box::new(|packet| {
                 packet
@@ -147,14 +217,14 @@ impl Uapi {
             mgr,
             info,
             started_at,
-            socket,
-            buf: [0u8; 1024],
+            request_rx,
             packet_rx,
             gc_ticker: interval(gc_interval),
             ping_timeout,
             ping: HashMap::new(),
         });
         tokio::task::spawn_local(future);
+        tokio::task::spawn_local(accept_loop(listener, request_tx));
         Ok(uapi)
     }
 
@@ -162,7 +232,7 @@ impl Uapi {
     fn select(&mut self) -> Vec<Selection<'_>> {
         vec![
             selection!(self.packet_rx.recv().await, handle_packet, it => it),
-            selection!(self.socket.recv_from(&mut self.buf).await, handle_message, it => it),
+            selection!(self.request_rx.recv().await, handle_request, it => it),
             selection!(self.gc_ticker.tick().await, gc),
         ]
     }
@@ -185,8 +255,8 @@ impl Uapi {
                 self.mesh.send_packet(src, Box::new(Pong(*uuid))).await?;
             }
             Pong(uuid) => {
-                if let Some((path, _)) = self.ping.remove(uuid) {
-                    self.reply(&path, &CryonetUapi::Pong).await?;
+                if let Some((reply, _)) = self.ping.remove(uuid) {
+                    let _ = reply.send(CryonetUapi::Pong);
                 } else {
                     debug!("Received unexpected pong with uuid {uuid}, dropping");
                 }
@@ -196,44 +266,37 @@ impl Uapi {
     }
 
     #[no_reply]
-    async fn handle_message(
-        &mut self,
-        result: io::Result<(usize, tokio::net::unix::SocketAddr)>,
-    ) -> Result<()> {
-        let (len, addr) = result?;
-        let Some(path) = addr.as_pathname() else {
-            error!("Received uapi message from non-path address, dropping");
+    async fn handle_request(&mut self, request: Option<Request>) -> Result<()> {
+        let Some(Request { command, reply }) = request else {
             return Ok(());
         };
-        let path = path.to_owned();
-        let cmd: CryonetUapi = match serde_json::from_slice(&self.buf[..len]) {
-            Ok(cmd) => cmd,
-            Err(err) => {
-                self.reply(
-                    &path,
-                    &CryonetUapi::Error(format!("invalid request: {err}")),
-                )
-                .await?;
-                return Ok(());
+        match command {
+            CryonetUapi::Ping(dst) => {
+                let uuid = Uuid::new_v4();
+                if let Err(err) = self
+                    .mesh
+                    .send_packet(dst, Box::new(UapiPayload::Ping(uuid)))
+                    .await
+                {
+                    let _ = reply.send(CryonetUapi::Error(format!("{err:#}")));
+                    return Ok(());
+                }
+                self.ping.insert(uuid, (reply, Instant::now()));
             }
-        };
-        match self.dispatch_message(cmd, &path).await {
-            Ok(Some(response)) => self.reply(&path, &response).await?,
-            Ok(None) => {}
-            Err(err) => {
-                self.reply(&path, &CryonetUapi::Error(format!("{err:#}")))
-                    .await?;
-            }
+            command => match self.dispatch_message(command).await {
+                Ok(response) => {
+                    let _ = reply.send(response);
+                }
+                Err(err) => {
+                    let _ = reply.send(CryonetUapi::Error(format!("{err:#}")));
+                }
+            },
         }
         Ok(())
     }
 
     #[skip]
-    async fn dispatch_message(
-        &mut self,
-        cmd: CryonetUapi,
-        path: &Path,
-    ) -> Result<Option<CryonetUapi>> {
+    async fn dispatch_message(&mut self, cmd: CryonetUapi) -> Result<CryonetUapi> {
         use CryonetUapi::*;
         let response = match cmd {
             GetLinks => GetLinksResponse(self.mesh.get_links().await?),
@@ -258,43 +321,26 @@ impl Uapi {
                 )
                 .await?,
             ),
-            Ping(dst) => {
-                let uuid = Uuid::new_v4();
-                self.mesh
-                    .send_packet(dst, Box::new(UapiPayload::Ping(uuid)))
-                    .await?;
-                self.ping.insert(uuid, (path.to_owned(), Instant::now()));
-                return Ok(None);
-            }
             other => Error(format!("unexpected request: {other:?}")),
         };
-        Ok(Some(response))
-    }
-
-    #[skip]
-    async fn reply(&self, path: &Path, response: &CryonetUapi) -> Result<()> {
-        let bytes = serde_json::to_vec(response)?;
-        self.socket.send_to(&bytes, path).await?;
-        Ok(())
+        Ok(response)
     }
 
     #[no_reply]
     async fn gc(&mut self) -> Result<()> {
         let now = Instant::now();
-        let ping_timeout = self.ping_timeout;
-        let mut expired = Vec::new();
-        self.ping.retain(|uuid, (path, instant)| {
-            if now.duration_since(*instant) > ping_timeout {
-                debug!("Removing expired ping with uuid {uuid}, sent at {instant:?}");
-                expired.push(path.clone());
-                false
-            } else {
-                true
+        let expired = self
+            .ping
+            .iter()
+            .filter_map(|(uuid, (_, instant))| {
+                (now.duration_since(*instant) > self.ping_timeout).then_some(*uuid)
+            })
+            .collect::<Vec<_>>();
+        for uuid in expired {
+            if let Some((reply, _)) = self.ping.remove(&uuid) {
+                debug!("Removing expired ping with uuid {uuid}");
+                let _ = reply.send(CryonetUapi::Error("ping timed out".to_owned()));
             }
-        });
-        for path in expired {
-            self.reply(&path, &CryonetUapi::Error("ping timed out".to_owned()))
-                .await?;
         }
         Ok(())
     }
