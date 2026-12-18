@@ -68,7 +68,7 @@ cryonet --metrics-listen 127.0.0.1:9101 ...
 curl http://127.0.0.1:9101/metrics
 ```
 
-The endpoint exposes mesh, IGP, full-mesh, registry, and per-peer counters.
+The endpoint exposes mesh, IGP, full-mesh, and per-peer counters.
 It is disabled unless `--metrics-listen` is set.
 
 ## Build

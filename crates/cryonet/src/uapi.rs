@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     connection::ConnManagerHandle,
-    fullmesh::{FullMeshHandle, registry::RegistryHandle},
+    fullmesh::FullMeshHandle,
     mesh::{
         MeshHandle,
         igp::IgpHandle,
@@ -32,7 +32,6 @@ pub(crate) async fn collect_stats(
     mesh: &MeshHandle,
     igp: &IgpHandle,
     fm: &FullMeshHandle,
-    registry: &RegistryHandle,
     uptime_ms: u64,
 ) -> Result<Stats> {
     let status = fm.get_peers().await?;
@@ -57,7 +56,6 @@ pub(crate) async fn collect_stats(
         mesh: mesh.get_stats().await?,
         igp: igp.get_stats().await?,
         fullmesh,
-        registry: registry.get_stats().await?,
     })
 }
 
@@ -67,7 +65,6 @@ pub(crate) struct Uapi {
     mesh: MeshHandle,
     igp: IgpHandle,
     fm: FullMeshHandle,
-    registry: RegistryHandle,
     mgr: ConnManagerHandle,
     info: DaemonInfo,
     started_at: StdInstant,
@@ -96,7 +93,6 @@ impl Uapi {
         mesh: MeshHandle,
         igp: IgpHandle,
         fm: FullMeshHandle,
-        registry: RegistryHandle,
         mgr: ConnManagerHandle,
         info: DaemonInfo,
         started_at: StdInstant,
@@ -106,7 +102,6 @@ impl Uapi {
             mesh,
             igp,
             fm,
-            registry,
             mgr,
             info,
             started_at,
@@ -122,7 +117,6 @@ impl Uapi {
         mesh: MeshHandle,
         igp: IgpHandle,
         fm: FullMeshHandle,
-        registry: RegistryHandle,
         mgr: ConnManagerHandle,
         info: DaemonInfo,
         started_at: StdInstant,
@@ -150,7 +144,6 @@ impl Uapi {
             mesh,
             igp,
             fm,
-            registry,
             mgr,
             info,
             started_at,
@@ -248,12 +241,12 @@ impl Uapi {
             GetIgpRoutes => GetIgpRoutesResponse(self.igp.get_routes().await?),
             GetIgpStatus => GetIgpStatusResponse(self.igp.get_status().await?),
             GetFullMeshPeers => GetFullMeshPeersResponse(self.fm.get_peers().await?),
-            GetNodes => GetNodesResponse(self.registry.get_nodes().await?),
+            GetNodes => GetNodesResponse(self.igp.get_nodes().await?),
             GetServers => GetServersResponse(self.mgr.get_servers().await?),
             GetInfo => {
                 let mut info = self.info.clone();
                 info.uptime_ms = self.started_at.elapsed().as_millis() as u64;
-                info.local_ips = self.registry.get_local_ips().await?;
+                info.local_ips = self.fm.get_local_ips().await?;
                 GetInfoResponse(info)
             }
             GetStats => GetStatsResponse(
@@ -261,7 +254,6 @@ impl Uapi {
                     &self.mesh,
                     &self.igp,
                     &self.fm,
-                    &self.registry,
                     self.started_at.elapsed().as_millis() as u64,
                 )
                 .await?,

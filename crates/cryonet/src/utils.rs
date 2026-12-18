@@ -41,14 +41,6 @@ pub(crate) fn delayed_interval(period: Duration) -> Interval {
     interval
 }
 
-pub(crate) fn random_below(bound: usize) -> usize {
-    if bound == 0 {
-        0
-    } else {
-        rand::random_range(0..bound)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

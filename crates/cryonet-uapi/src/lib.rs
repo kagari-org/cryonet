@@ -53,8 +53,6 @@ pub struct LinkInfo {
 pub struct NodeInfo {
     pub id: NodeId,
     pub name: String,
-    pub ips: Vec<String>,
-    pub last_seen_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,18 +180,11 @@ pub struct FullMeshStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegistryStats {
-    pub nodes: u64,
-    pub ips: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
     pub uptime_ms: u64,
     pub mesh: MeshStats,
     pub igp: IgpStats,
     pub fullmesh: FullMeshStats,
-    pub registry: RegistryStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

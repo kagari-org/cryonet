@@ -9,7 +9,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    fullmesh::{FullMeshHandle, registry::RegistryHandle},
+    fullmesh::FullMeshHandle,
     mesh::{MeshHandle, igp::IgpHandle},
     uapi::collect_stats,
 };
@@ -21,7 +21,6 @@ pub(crate) struct MetricsState {
     mesh: MeshHandle,
     igp: IgpHandle,
     fm: FullMeshHandle,
-    registry: RegistryHandle,
     info: DaemonInfo,
     started_at: Instant,
 }
@@ -31,7 +30,6 @@ impl MetricsState {
         mesh: MeshHandle,
         igp: IgpHandle,
         fm: FullMeshHandle,
-        registry: RegistryHandle,
         info: DaemonInfo,
         started_at: Instant,
     ) -> Self {
@@ -39,7 +37,6 @@ impl MetricsState {
             mesh,
             igp,
             fm,
-            registry,
             info,
             started_at,
         }
@@ -48,8 +45,7 @@ impl MetricsState {
     async fn render(&self) -> Result<String> {
         let peers = self.fm.get_peers().await?;
         let uptime_ms = self.started_at.elapsed().as_millis() as u64;
-        let stats =
-            collect_stats(&self.mesh, &self.igp, &self.fm, &self.registry, uptime_ms).await?;
+        let stats = collect_stats(&self.mesh, &self.igp, &self.fm, uptime_ms).await?;
         Ok(render_metrics(&self.info, &stats, &peers))
     }
 }
@@ -339,19 +335,6 @@ fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> S
         fm.received,
     );
 
-    gauge(
-        &mut out,
-        "cryonet_registry_nodes",
-        "Nodes in the registry.",
-        stats.registry.nodes,
-    );
-    gauge(
-        &mut out,
-        "cryonet_registry_ips",
-        "IPs in the registry.",
-        stats.registry.ips,
-    );
-
     let _ = writeln!(
         out,
         "# HELP cryonet_peer_up Whether the full-mesh peer is connected."
@@ -451,7 +434,7 @@ fn escape_label(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cryonet_uapi::{FullMeshStats, IgpStats, MeshStats, RegistryStats};
+    use cryonet_uapi::{FullMeshStats, IgpStats, MeshStats};
 
     fn stats() -> Stats {
         Stats {
@@ -492,7 +475,6 @@ mod tests {
                 sent: 100,
                 received: 200,
             },
-            registry: RegistryStats { nodes: 1, ips: 2 },
         }
     }
 

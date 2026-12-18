@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 
 use crate::{
     fullmesh::{
-        ControlMessage, NotifyFn, is_initiator,
+        ControlMessage, is_initiator,
         path::ProbeRole,
         peer::{PeerAction, PeerConfig, PeerEvent, PeerMachine},
         tun::TunManager,
@@ -36,7 +36,6 @@ pub(crate) struct FullMesh {
     id: NodeId,
     session: u64,
     mesh: MeshHandle,
-    registry: crate::fullmesh::registry::RegistryHandle,
     dm: Rc<Mutex<TunManager>>,
     transport_config: TransportConfig,
     transports: HashMap<NodeId, Arc<Transport>>,
@@ -44,7 +43,7 @@ pub(crate) struct FullMesh {
     pmtu: bool,
 
     peers: HashMap<NodeId, PeerMachine>,
-    desired: HashSet<NodeId>,
+    known: HashMap<NodeId, Instant>,
     probes: HashMap<(NodeId, u64), Arc<Mutex<ProbeRegistration>>>,
     probe_tasks: HashMap<(NodeId, u64), JoinHandle<()>>,
     probe_pairs: HashMap<(NodeId, u64), mpsc::Sender<Vec<ProbePair>>>,
@@ -60,7 +59,6 @@ pub(crate) struct FullMesh {
     peer_tick: Interval,
     roster_tick: Interval,
     config: PeerConfig,
-    _notifier: Arc<NotifyFn>,
 }
 
 #[derive(Clone)]
@@ -69,9 +67,11 @@ pub(crate) struct FullMeshHandle {
 }
 
 enum Command {
-    Wake,
     GetPeers(oneshot::Sender<Result<FullMeshStatus>>),
+    GetLocalIps(oneshot::Sender<Result<Vec<String>>>),
 }
+
+const ROSTER_GRACE: Duration = Duration::from_secs(120);
 
 enum PathEvent {
     ProbeDone {
@@ -90,7 +90,6 @@ impl FullMesh {
     pub(crate) async fn new(
         id: NodeId,
         mesh: MeshHandle,
-        registry: crate::fullmesh::registry::RegistryHandle,
         dm: Rc<Mutex<TunManager>>,
         transport_config: TransportConfig,
         encrypt_local: bool,
@@ -99,19 +98,6 @@ impl FullMesh {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (path_tx, path_rx) = mpsc::channel(256);
         let handle = FullMeshHandle { tx: cmd_tx };
-        let notifier: Arc<NotifyFn> = {
-            let handle = handle.clone();
-            Arc::new(Box::new(move || {
-                let handle = handle.clone();
-                Box::pin(async move {
-                    handle.wake();
-                    Ok(())
-                })
-            }))
-        };
-        registry
-            .register_notifier(Arc::downgrade(&notifier))
-            .await?;
         let session = new_session();
         let packet_rx = mesh
             .add_dispatchee(Box::new(|packet| {
@@ -125,12 +111,11 @@ impl FullMesh {
             id,
             session,
             mesh,
-            registry,
             dm,
             transport_config,
             transports: HashMap::new(),
             peers: HashMap::new(),
-            desired: HashSet::new(),
+            known: HashMap::new(),
             probes: HashMap::new(),
             probe_tasks: HashMap::new(),
             probe_pairs: HashMap::new(),
@@ -146,7 +131,6 @@ impl FullMesh {
             config: PeerConfig::default(),
             encrypt_local,
             pmtu,
-            _notifier: notifier.clone(),
         };
         tokio::task::spawn_local(fm.run());
         Ok(handle)
@@ -249,19 +233,23 @@ impl FullMesh {
 
     async fn on_command(&mut self, command: Command) -> bool {
         match command {
-            Command::Wake => {
-                if let Err(err) = self.sync_roster().await {
-                    warn!("failed to sync full mesh roster: {err:?}");
-                }
-                self.on_peer_tick().await;
-                true
-            }
             Command::GetPeers(reply) => {
                 let status = self.status().await;
                 let _ = reply.send(status);
                 true
             }
+            Command::GetLocalIps(reply) => {
+                let _ = reply.send(self.local_ips().await);
+                true
+            }
         }
+    }
+
+    async fn local_ips(&self) -> Result<Vec<String>> {
+        let mut ips = self.dm.lock().await.ips().await?;
+        ips.sort();
+        ips.dedup();
+        Ok(ips.into_iter().map(|ip| ip.to_string()).collect())
     }
 
     fn ensure_peer(&mut self, peer: NodeId) {
@@ -344,10 +332,22 @@ impl FullMesh {
     }
 
     async fn sync_roster(&mut self) -> Result<()> {
-        let table = self.registry.get_node_table().await?;
-        let live = table.keys().copied().collect::<HashSet<_>>();
-        self.desired = live.clone();
         let now = Instant::now();
+        let mut live = self
+            .mesh
+            .get_routes()
+            .await?
+            .into_keys()
+            .collect::<HashSet<_>>();
+        live.extend(self.mesh.get_link_ids().await?);
+        live.remove(&self.id);
+        for peer in &live {
+            self.known.insert(*peer, now);
+        }
+        self.known.retain(|peer, last_seen| {
+            live.contains(peer) || now.duration_since(*last_seen) < ROSTER_GRACE
+        });
+        let live = self.known.keys().copied().collect::<HashSet<_>>();
         for peer in &live {
             self.ensure_peer(*peer);
             let was_desired = self.peers.get(peer).is_some_and(PeerMachine::is_desired);
@@ -746,14 +746,19 @@ impl FullMesh {
 }
 
 impl FullMeshHandle {
-    pub(crate) fn wake(&self) {
-        let _ = self.tx.try_send(Command::Wake);
-    }
-
     pub(crate) async fn get_peers(&self) -> Result<FullMeshStatus> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::GetPeers(tx))
+            .await
+            .map_err(|_| anyhow!("full mesh actor is gone"))?;
+        rx.await.map_err(|_| anyhow!("full mesh actor is gone"))?
+    }
+
+    pub(crate) async fn get_local_ips(&self) -> Result<Vec<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::GetLocalIps(tx))
             .await
             .map_err(|_| anyhow!("full mesh actor is gone"))?;
         rx.await.map_err(|_| anyhow!("full mesh actor is gone"))?

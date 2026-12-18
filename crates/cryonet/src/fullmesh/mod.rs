@@ -1,19 +1,12 @@
-use std::{collections::HashMap, future::Future, net::IpAddr, pin::Pin};
-
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    mesh::packet::{NodeId, Payload},
-    utils::Instant,
-};
+use crate::mesh::packet::{NodeId, Payload};
 
 pub(crate) mod actor;
 pub(crate) mod control;
 pub(crate) mod icmp;
 pub(crate) mod path;
 pub(crate) mod peer;
-pub(crate) mod registry;
 pub(crate) mod session;
 pub(crate) mod tun;
 
@@ -61,18 +54,6 @@ pub(crate) enum ControlMessage {
 
 #[typetag::serde]
 impl Payload for ControlMessage {}
-
-#[derive(Clone, Copy)]
-pub(crate) struct IpEntry {
-    pub(crate) node: NodeId,
-    pub(crate) claim: u64,
-    pub(crate) seen: Instant,
-}
-
-pub(crate) type IpMap = HashMap<IpAddr, IpEntry>;
-
-pub(crate) type NotifyFn =
-    Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
 fn pair_initiator(a: NodeId, b: NodeId) -> NodeId {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };

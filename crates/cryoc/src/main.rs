@@ -398,7 +398,7 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
 
 fn print_nodes(mut nodes: Vec<NodeInfo>) {
     nodes.sort_by_key(|node| node.id);
-    println!("REGISTRY NODES ({})", nodes.len());
+    println!("NODES ({})", nodes.len());
     if nodes.is_empty() {
         println!("  (none)");
         return;
@@ -411,10 +411,10 @@ fn print_nodes(mut nodes: Vec<NodeInfo>) {
             } else {
                 format!("{} ({:X})", node.name, node.id)
             };
-            vec![label, format_ms(node.last_seen_ms), join_or_dash(&node.ips)]
+            vec![label]
         })
         .collect::<Vec<_>>();
-    table(&["NODE", "LAST SEEN", "IPS"], &rows);
+    table(&["NODE"], &rows);
 }
 
 fn print_servers(servers: Vec<ServerInfo>, names: &HashMap<NodeId, String>) {
@@ -549,11 +549,6 @@ fn print_stats(stats: Stats) {
             format_bytes(fullmesh.sent),
             format_bytes(fullmesh.received)
         ),
-    );
-    let registry = &stats.registry;
-    kv(
-        "REGISTRY",
-        format!("nodes {} · ips {}", registry.nodes, registry.ips),
     );
 }
 

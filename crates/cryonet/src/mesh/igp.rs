@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Error, Result};
-use cryonet_uapi::{IgpNeighbor, IgpRequest, IgpRoute, IgpSource, IgpStats, IgpStatus};
+use cryonet_uapi::{IgpNeighbor, IgpRequest, IgpRoute, IgpSource, IgpStats, IgpStatus, NodeInfo};
 use sactor::sactor;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
@@ -27,6 +27,7 @@ pub(crate) struct Igp {
     handle: IgpHandle,
 
     id: NodeId,
+    name: String,
     mesh: MeshHandle,
 
     costs: HashMap<NodeId, Cost>,
@@ -57,13 +58,27 @@ pub(crate) struct Igp {
 impl Payload for IgpPayload {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum IgpPayload {
-    Hello { seq: Seq },
-    HelloReply { seq: Seq },
-    RouteRequest { dst: NodeId }, // only used when route is about to expire
+    Hello {
+        seq: Seq,
+    },
+    HelloReply {
+        seq: Seq,
+    },
+    RouteRequest {
+        dst: NodeId,
+    }, // only used when route is about to expire
     RouteDump,
-    SequenceRequest { seq: Seq, dst: NodeId, ttl: u16 },
-    Update { metric: SeqMetric, dst: NodeId },
-    Updates(Vec<(SeqMetric, NodeId)>),
+    SequenceRequest {
+        seq: Seq,
+        dst: NodeId,
+        ttl: u16,
+    },
+    Update {
+        metric: SeqMetric,
+        dst: NodeId,
+        name: String,
+    },
+    Updates(Vec<(SeqMetric, NodeId, String)>),
 }
 
 struct Cost {
@@ -91,19 +106,20 @@ struct IgpCounters {
 // RFC 8966 3.2.7: retry pending seqno requests a small number of times
 const MAX_SEQNO_REQUEST_RETRIES: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Route {
     pub(crate) metric: SeqMetric,
     pub(crate) computed_metric: u32,
     pub(crate) dst: NodeId,
     pub(crate) from: NodeId,
+    pub(crate) name: String,
     pub(crate) timeout: Instant,
     pub(crate) selected: bool,
 }
 
 #[sactor(pub(crate))]
 impl Igp {
-    pub(crate) async fn new(id: NodeId, mesh: MeshHandle) -> Result<IgpHandle> {
+    pub(crate) async fn new(id: NodeId, name: String, mesh: MeshHandle) -> Result<IgpHandle> {
         // RFC 8966 3.4.1 allows shortening the Hello interval at any time but
         // increasing it only right before sending a Hello, and 3.7.1 requires
         // each route to be advertised at least once per Update interval.
@@ -120,6 +136,7 @@ impl Igp {
             1000,
             64,
             id,
+            name,
             mesh,
         )
         .await
@@ -137,6 +154,7 @@ impl Igp {
         update_threshold: u32,
         dump_batch_size: usize,
         id: NodeId,
+        name: String,
         mesh: MeshHandle,
     ) -> Result<IgpHandle> {
         let packet_rx = mesh
@@ -150,12 +168,13 @@ impl Igp {
         let mesh_event_rx = mesh.subscribe_mesh_events().await?;
         let now = Instant::now();
         let mut routes = HashMap::new();
-        routes.insert((id, id), self_route(id, now, route_timeout));
+        routes.insert((id, id), self_route(id, name.clone(), now, route_timeout));
         let mut sources = HashMap::new();
         sources.insert(id, self_source(now, source_timeout));
         let (future, igp) = Igp::run(move |handle| Igp {
             handle,
             id,
+            name,
             mesh: mesh.clone(),
             costs: HashMap::new(),
             sources,
@@ -226,12 +245,13 @@ impl Igp {
         // add self route
         let now = Instant::now();
         let id = self.id;
+        let name = self.name.clone();
         let route_timeout = self.route_timeout;
         let source_timeout = self.source_timeout;
         self.routes
             .entry((id, id))
             .and_modify(|route| route.timeout = now + route_timeout)
-            .or_insert_with(|| self_route(id, now, route_timeout));
+            .or_insert_with(|| self_route(id, name, now, route_timeout));
         self.sources
             .entry(id)
             .and_modify(|source| source.1 = now + source_timeout)
@@ -239,7 +259,7 @@ impl Igp {
 
         self.select_route().await?;
 
-        let mut updates: Vec<(SeqMetric, NodeId)> = Vec::with_capacity(self.routes.len());
+        let mut updates: Vec<(SeqMetric, NodeId, String)> = Vec::with_capacity(self.routes.len());
         for ((dst, _), route) in &self.routes {
             if !route.selected {
                 continue;
@@ -259,7 +279,7 @@ impl Igp {
                     warn!("Missing source for node {dst:X} during RouteDump, inserting");
                 }
             }
-            updates.push((distance, route.dst));
+            updates.push((distance, route.dst, route.name.clone()));
         }
 
         for chunk in updates.chunks(self.dump_batch_size) {
@@ -357,8 +377,9 @@ impl Igp {
                     .find(|((d, _), r)| d == dst && r.selected);
                 match route {
                     Some((_, route)) => {
+                        let name = route.name.clone();
                         let distance = route_distance(route);
-                        self.advertise(*dst, distance).await?;
+                        self.advertise(*dst, distance, &name).await?;
                     }
                     None => {
                         self.stats.updates_sent += 1;
@@ -375,16 +396,16 @@ impl Igp {
                 self.handle_sequence_request(src, *seq, *dst, *ttl).await?;
             }
 
-            IgpPayload::Update { metric, dst } => {
-                if self.apply_update(src, *metric, *dst).await? {
+            IgpPayload::Update { metric, dst, name } => {
+                if self.apply_update(src, *metric, *dst, name).await? {
                     self.select_route().await?;
                 }
             }
 
             IgpPayload::Updates(updates) => {
                 let mut changed = false;
-                for (metric, dst) in updates {
-                    changed |= self.apply_update(src, *metric, *dst).await?;
+                for (metric, dst, name) in updates {
+                    changed |= self.apply_update(src, *metric, *dst, name).await?;
                 }
                 if changed {
                     self.select_route().await?;
@@ -412,8 +433,9 @@ impl Igp {
             return Ok(());
         }
         if seq <= route.metric.seq {
+            let name = route.name.clone();
             let distance = route_distance(route);
-            self.advertise(dst, distance).await?;
+            self.advertise(dst, distance, &name).await?;
             return Ok(());
         }
         if dst == self.id {
@@ -428,8 +450,9 @@ impl Igp {
             // backwards. This is a deliberate local extension to the literal
             // +1 behaviour, not a spontaneous increment.
             route.metric.seq = self_seq_after_request(route.metric.seq, seq);
+            let name = route.name.clone();
             let distance = route_distance(route);
-            self.advertise(dst, distance).await?;
+            self.advertise(dst, distance, &name).await?;
             return Ok(());
         }
         if ttl == 0 {
@@ -472,7 +495,13 @@ impl Igp {
     }
 
     #[skip]
-    async fn apply_update(&mut self, src: NodeId, metric: SeqMetric, dst: NodeId) -> Result<bool> {
+    async fn apply_update(
+        &mut self,
+        src: NodeId,
+        metric: SeqMetric,
+        dst: NodeId,
+        name: &str,
+    ) -> Result<bool> {
         self.stats.updates_received += 1;
         if dst == self.id {
             // ignore updates about ourself
@@ -503,6 +532,7 @@ impl Igp {
                     computed_metric,
                     dst,
                     from: src,
+                    name: name.to_owned(),
                     timeout: Instant::now() + self.route_timeout,
                     selected: false,
                 });
@@ -522,6 +552,7 @@ impl Igp {
                     route.metric.metric = u32::MAX;
                 } else {
                     route.metric = metric;
+                    route.name = name.to_owned();
                 }
                 route.computed_metric = computed_metric;
                 if metric.metric != u32::MAX {
@@ -541,8 +572,10 @@ impl Igp {
         {
             self.requests.remove(&dst);
             // trigger update
-            let distance = route_distance(&self.routes[&(dst, src)]);
-            self.advertise(dst, distance).await?;
+            let route = &self.routes[&(dst, src)];
+            let name = route.name.clone();
+            let distance = route_distance(route);
+            self.advertise(dst, distance, &name).await?;
         }
 
         Ok(true)
@@ -585,12 +618,13 @@ impl Igp {
     }
 
     #[skip]
-    async fn advertise(&mut self, dst: NodeId, distance: SeqMetric) -> Result<()> {
+    async fn advertise(&mut self, dst: NodeId, distance: SeqMetric, name: &str) -> Result<()> {
         self.stats.updates_sent += 1;
         self.mesh
             .broadcast_packet_local(Box::new(IgpPayload::Update {
                 dst,
                 metric: distance,
+                name: name.to_owned(),
             }))
             .await
     }
@@ -598,15 +632,18 @@ impl Igp {
     async fn select_route(&mut self) -> Result<()> {
         let now = Instant::now();
         let mut routes: HashMap<NodeId, Vec<(&mut Route, &NodeId)>> = HashMap::new();
-        let mut previous = HashMap::new();
+        let mut previous: HashMap<NodeId, (SeqMetric, String)> = HashMap::new();
         for ((dst, neigh), route) in &mut self.routes {
             if route.selected {
                 previous.insert(
                     *dst,
-                    SeqMetric {
-                        seq: route.metric.seq,
-                        metric: route.computed_metric,
-                    },
+                    (
+                        SeqMetric {
+                            seq: route.metric.seq,
+                            metric: route.computed_metric,
+                        },
+                        route.name.clone(),
+                    ),
                 );
             }
             route.selected = false;
@@ -629,11 +666,15 @@ impl Igp {
             self.mesh.set_route(dst, best.from).await?;
 
             let distance = route_distance(best);
+            let name = best.name.clone();
 
             // advertise when the distance we send changes, not only when the FD changes
             let significant = should_advertise(
-                previous.get(&dst).copied(),
+                previous
+                    .get(&dst)
+                    .map(|(metric, name)| (*metric, name.as_str())),
                 distance,
+                &name,
                 source.is_none(),
                 self.update_threshold,
             );
@@ -740,6 +781,21 @@ impl Igp {
             .collect()
     }
 
+    pub(crate) fn get_nodes(&self) -> Vec<NodeInfo> {
+        let mut nodes = self
+            .routes
+            .values()
+            .filter(|route| route.selected && route.dst != self.id)
+            .map(|route| NodeInfo {
+                id: route.dst,
+                name: route.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|node| node.id);
+        nodes.dedup_by_key(|node| node.id);
+        nodes
+    }
+
     pub(crate) fn get_status(&self) -> IgpStatus {
         let now = Instant::now();
         let mut neighbors = self
@@ -823,7 +879,7 @@ fn route_distance(route: &Route) -> SeqMetric {
     }
 }
 
-fn self_route(id: NodeId, now: Instant, route_timeout: Duration) -> Route {
+fn self_route(id: NodeId, name: String, now: Instant, route_timeout: Duration) -> Route {
     Route {
         metric: SeqMetric {
             seq: Seq(0),
@@ -832,6 +888,7 @@ fn self_route(id: NodeId, now: Instant, route_timeout: Duration) -> Route {
         computed_metric: 0,
         dst: id,
         from: id,
+        name,
         timeout: now + route_timeout,
         selected: true,
     }
@@ -909,15 +966,17 @@ fn select_best_route<'a>(
 }
 
 fn should_advertise(
-    previous: Option<SeqMetric>,
+    previous: Option<(SeqMetric, &str)>,
     distance: SeqMetric,
+    name: &str,
     source_missing: bool,
     update_threshold: u32,
 ) -> bool {
     source_missing
-        || previous.is_none_or(|previous| {
+        || previous.is_none_or(|(previous, previous_name)| {
             previous.seq != distance.seq
                 || previous.metric.abs_diff(distance.metric) > update_threshold
+                || previous_name != name
         })
 }
 
@@ -951,6 +1010,7 @@ fn generate_update(route: &Route) -> Box<dyn Payload> {
     Box::new(IgpPayload::Update {
         dst: route.dst,
         metric: route_distance(route),
+        name: route.name.clone(),
     })
 }
 
@@ -961,6 +1021,7 @@ fn generate_retraction(dst: NodeId) -> Box<dyn Payload> {
             seq: Seq(0),
             metric: u32::MAX,
         },
+        name: String::new(),
     })
 }
 
@@ -977,6 +1038,7 @@ mod tests {
             computed_metric: computed,
             dst,
             from,
+            name: format!("node-{dst}"),
             timeout: Instant::now(),
             selected: false,
         }
@@ -1089,12 +1151,43 @@ mod tests {
             seq: Seq(5),
             metric: 111,
         };
-        assert!(!should_advertise(Some(previous), same, false, 10));
-        assert!(should_advertise(Some(previous), newer, false, 10));
-        assert!(!should_advertise(Some(previous), small, false, 10));
-        assert!(should_advertise(Some(previous), large, false, 10));
-        assert!(should_advertise(None, same, false, 10));
-        assert!(should_advertise(Some(previous), same, true, 10));
+        assert!(!should_advertise(
+            Some((previous, "a")),
+            same,
+            "a",
+            false,
+            10
+        ));
+        assert!(should_advertise(
+            Some((previous, "a")),
+            newer,
+            "a",
+            false,
+            10
+        ));
+        assert!(!should_advertise(
+            Some((previous, "a")),
+            small,
+            "a",
+            false,
+            10
+        ));
+        assert!(should_advertise(
+            Some((previous, "a")),
+            large,
+            "a",
+            false,
+            10
+        ));
+        assert!(should_advertise(
+            Some((previous, "a")),
+            same,
+            "b",
+            false,
+            10
+        ));
+        assert!(should_advertise(None, same, "a", false, 10));
+        assert!(should_advertise(Some((previous, "a")), same, "a", true, 10));
     }
 
     #[test]

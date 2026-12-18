@@ -1,19 +1,17 @@
 #![feature(try_blocks)]
 #![allow(clippy::new_ret_no_self)]
 use std::{
-    collections::HashMap,
     env::var,
     future::pending,
     net::{Ipv6Addr, SocketAddr},
     path::PathBuf,
     rc::Rc,
     str::FromStr,
-    sync::Arc,
 };
 
 use crate::{
     connection::ConnManager,
-    fullmesh::{FullMesh, registry::Registry, tun::TunManager},
+    fullmesh::{FullMesh, tun::TunManager},
     mesh::{Mesh, igp::Igp},
 };
 use anyhow::{Result, bail};
@@ -197,10 +195,9 @@ async fn main() -> Result<()> {
                     utils::init_mpls()?;
                 }
                 let mesh = Mesh::new(id);
-                let igp = Igp::new(id, mesh.clone()).await?;
+                let igp = Igp::new(id, name.clone(), mesh.clone()).await?;
                 let mgr = ConnManager::new(id, mesh.clone(), args.token, args.servers, args.listen)
                     .await?;
-                let ips = Arc::new(Mutex::new(HashMap::new()));
                 let dm = Rc::new(Mutex::new(TunManager::new(
                     args.interface_prefix,
                     args.enable_packet_information,
@@ -221,11 +218,9 @@ async fn main() -> Result<()> {
                     pmtu,
                     ..Default::default()
                 };
-                let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;
                 let fm = FullMesh::new(
                     id,
                     mesh.clone(),
-                    registry.clone(),
                     dm.clone(),
                     transport_config,
                     !args.no_encrypt_local,
@@ -237,14 +232,12 @@ async fn main() -> Result<()> {
                         mesh.clone(),
                         igp.clone(),
                         fm.clone(),
-                        registry.clone(),
                         info.clone(),
                         started_at,
                     );
                     (addr, state)
                 });
-                let _uapi =
-                    Uapi::new(mesh, igp, fm, registry, mgr, info, started_at, ctl_path).await?;
+                let _uapi = Uapi::new(mesh, igp, fm, mgr, info, started_at, ctl_path).await?;
                 if let Some((addr, state)) = metrics {
                     metrics::start(addr, state).await?;
                 }

@@ -850,6 +850,7 @@ mod tests {
                     1000,
                     64,
                     id,
+                    format!("node-{id}"),
                     mesh,
                 )
             };
@@ -878,6 +879,22 @@ mod tests {
             assert_eq!(mesh_b.get_routes().await.unwrap().get(&a), Some(&a));
             assert_eq!(mesh_b.get_routes().await.unwrap().get(&c), Some(&c));
             assert_eq!(mesh_c.get_routes().await.unwrap().get(&a), Some(&b));
+
+            assert!(
+                wait_until(|| async {
+                    let names = |nodes: Vec<cryonet_uapi::NodeInfo>, node: NodeId, name: &str| {
+                        nodes
+                            .iter()
+                            .any(|known| known.id == node && known.name == name)
+                    };
+                    names(igp_a.get_nodes().await.unwrap(), c, "node-3")
+                        && names(igp_c.get_nodes().await.unwrap(), a, "node-1")
+                        && names(igp_b.get_nodes().await.unwrap(), a, "node-1")
+                        && names(igp_b.get_nodes().await.unwrap(), c, "node-3")
+                })
+                .await,
+                "node names propagate with routes"
+            );
 
             mesh_b.remove_link(c).await.unwrap();
             mesh_c.remove_link(b).await.unwrap();
@@ -981,6 +998,7 @@ mod tests {
                     1000,
                     64,
                     id,
+                    format!("node-{id}"),
                     mesh,
                 )
             };
